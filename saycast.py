@@ -140,6 +140,7 @@ REPLACEMENTS = {
 # so "slash cast ..." stays plain text and can never become a command.
 CHANNELS = {"say": "/s", "party": "/p", "guild": "/g", "raid": "/ra", "yell": "/y", "instance": "/i",
             "officer": "/o", "reply": "/r", "whisper": "/w", "tell": "/w",
+            "s": "/s", "p": "/p", "g": "/g", "ra": "/ra", "y": "/y", "i": "/i", "o": "/o", "r": "/r", "w": "/w",
             "one": "/1", "two": "/2", "three": "/3", "four": "/4", "five": "/5",
             "1": "/1", "2": "/2", "3": "/3", "4": "/4", "5": "/5"}
 CHANNEL_RE = re.compile(r"^(?:forward\s+)?slash\s+(" + "|".join(CHANNELS) + r")\b[\s,.:;!?-]*(.*)$", re.I | re.S)
@@ -1568,6 +1569,11 @@ def selftest():
     assert clean("slash guild gg") == "/g GG" and clean("forward slash two hi") == "/2 hi"
     assert clean("slash whisper Bob, thanks for the heal") == "/w Bob thanks for the heal"
     assert clean("slash raid") is None and clean("slash whisper Bob") is None
+    # the short names WoW uses: "slash g", "Slash G." etc.
+    assert clean("slash g hello guild") == "/g hello guild" and clean("Slash G. hello") == "/g hello"
+    assert clean("slash s hi there") == "/s hi there" and clean("slash p pull in 5") == "/p pull in 5"
+    assert clean("slash ra ready") == "/ra ready" and clean("slash w Bob hey") == "/w Bob hey"
+    assert clean("slash gold is high") == "slash gold is high"  # a word that merely starts with a letter is not a channel
     assert clean("slash cast fireball") == "slash cast fireball"  # unknown words stay plain chat text
     # the text after a channel is sent as its own chat line, so it may never be a command
     assert clean("/s /script x") is None and clean("/p /cast fireball") is None and clean("/w Bob /run x") is None

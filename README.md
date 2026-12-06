@@ -31,7 +31,7 @@ Start with **"slash" + a channel** and SayCast sends the rest to that channel, w
 
 > "Slash party, don't pull anything, we're waiting for mages" sends `/p don't pull anything, we're waiting for mages`
 
-Channels: `say`, `party`, `guild`, `raid`, `yell`, `instance`, `officer`, `reply`, `one` to `five` (or `1` to `5`), and `whisper`/`tell` followed by a name ("slash whisper Bob thanks for the heal"). Anything else after "slash" (like "slash cast") is just sent as ordinary chat text, never as a command.
+Channels: `say`, `party`, `guild`, `raid`, `yell`, `instance`, `officer`, `reply`, `one` to `five` (or `1` to `5`), the short names WoW uses (`s p g ra y i o r`), and `whisper`/`tell`/`w` followed by a name ("slash whisper Bob thanks for the heal"). Anything else after "slash" (like "slash cast") is just sent as ordinary chat text, never as a command.
 
 WoW needs the channel and the text as separate sends, so SayCast types `Enter`, `/p`, `Enter`, then `Enter`, your text, `Enter`. The first step only switches channel and sends no message. Your chat box then stays on that channel until you switch it, which is normal WoW behaviour.
 

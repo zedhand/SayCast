@@ -21,6 +21,7 @@ jobs:
       - run: pip install -r requirements.txt pyflakes
       - run: python -m pyflakes saycast.py brand.py make_icon.py
       - run: python saycast.py --selftest
+      - run: python tests/test_safety.py
 
   release:
     # Pushing a tag like v1.0.0 builds SayCast.exe and publishes it with a SHA-256 checksum.
@@ -37,11 +38,20 @@ jobs:
           cache: pip
       - name: Tag must match VERSION in saycast.py
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           $v = (Select-String -Path saycast.py -Pattern '^VERSION = "(.+?)"').Matches[0].Groups[1].Value
-          if ("v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match VERSION $v" }
+          if ("v$v" -ne $env:TAG) { throw "Tag $env:TAG does not match VERSION $v" }
       - run: .\build.bat
         shell: cmd
+      - name: Smoke-test the built exe (logic check, then load the model and transcribe)
+        shell: pwsh
+        run: |
+          foreach ($flag in '--selftest', '--modelcheck') {
+            $p = Start-Process dist\SayCast.exe -ArgumentList $flag -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "SayCast.exe $flag failed (exit code $($p.ExitCode))" }
+          }
       - name: Checksum
         shell: pwsh
         run: |
@@ -51,4 +61,5 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist\SayCast.exe dist\SayCast.exe.sha256 --title "SayCast ${{ github.ref_name }}" --generate-notes
+          TAG: ${{ github.ref_name }}
+        run: gh release create $env:TAG dist\SayCast.exe dist\SayCast.exe.sha256 --title "SayCast $env:TAG" --generate-notes

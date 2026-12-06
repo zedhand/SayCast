@@ -67,6 +67,7 @@ Settings save as you change them. The tray menu also has Pause and Quit.
 - The on-screen text needs WoW in windowed or borderless mode (not exclusive fullscreen).
 - Your clipboard is restored after each send, but only text: a copied image or file is not kept. Windows clipboard history will record the spoken lines.
 - The microphone is only open while you talk (and while Settings is open for the level meter). Opening it adds a fraction of a second after you press; the beep means it is ready.
+- Some antivirus tools may flag SayCast, because it watches the keyboard and mouse for your talk button (that is how it works). The source is here to read, and every release has a SHA-256 checksum.
 - Windows only.
 
 ## Build from source
@@ -77,7 +78,7 @@ Needs Python 3.10+ on PATH. From the project folder:
 build.bat
 ```
 
-This installs the dependencies, builds the icon, and writes `dist\SayCast.exe`. Self-check: `python saycast.py --selftest`.
+This installs the dependencies, builds the icon, and writes `dist\SayCast.exe`. Self-checks (no tray, hooks or microphone): `python saycast.py --selftest` for the logic, `--modelcheck` to load the speech model and transcribe a second of silence. Both also work on `SayCast.exe`.
 
 ## Files
 

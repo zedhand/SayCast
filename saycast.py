@@ -19,6 +19,7 @@ Settings live in %APPDATA%\\SayCast\\settings.json (tray menu -> Open settings f
 import ctypes
 import ctypes.wintypes as wt
 import hashlib
+import importlib.util
 import json
 import os
 import queue
@@ -27,6 +28,8 @@ import sys
 import threading
 import time
 import tkinter as tk
+import types
+import unicodedata
 import winreg
 import winsound
 from collections import deque
@@ -78,7 +81,7 @@ DEFAULTS = {
     "language": "en",            # spoken language code, or "auto"; non-English uses the multilingual models
     "check_updates": False,      # opt-in: ask github.com for a newer release on start
 }
-VERSION = "1.0.2"                # must match the release tag (v1.0.2); CI checks this
+VERSION = "1.0.3"                # must match the release tag (v1.0.3); CI checks this
 RELEASES_API = "https://api.github.com/repos/zedhand/SayCast/releases/latest"
 MAX_CHARS = 255                  # WoW chat limit; longer text is trimmed, never split
 CALIBRATE_KEY = "c"              # used with Ctrl+Alt
@@ -249,6 +252,8 @@ def load_cfg():
         pass
     except Exception as e:
         log(f"[settings] couldn't read {CFG_FILE}: {e}")
+    for key, lo, hi in (("cancel_window", 0, 5), ("max_record", 1, 120), ("min_hold", 0, 2)):
+        cfg[key] = min(max(cfg[key], lo), hi)  # a hand-edited 1e9 would make every send wait forever
     ptt = str_to_ptt(cfg["ptt"])
     try:
         with open(CLICK_FILE) as f:
@@ -260,6 +265,8 @@ def load_cfg():
 def _type_ok(default, v) -> bool:
     if default is None:  # "ptt": a string or unset
         return v is None or isinstance(v, str)
+    if isinstance(default, dict):  # "replacements": text -> text only
+        return isinstance(v, dict) and all(isinstance(a, str) and isinstance(b, str) for a, b in v.items())
     if isinstance(default, bool):
         return isinstance(v, bool)
     if isinstance(default, (int, float)):
@@ -457,6 +464,9 @@ def send_to_chat(text: str) -> bool:
         # "/p hello" is two sends: first the channel ("/p" + Enter, which sends no message and closes the
         # box), then reopen chat and send the text. Plain text is just open, paste, Enter.
         channel, body = split_channel(text)
+        if channel and body.lstrip().startswith("/"):  # last line of defence: clean() already blocks this
+            log("[not sent] message body would be a slash command")
+            return False
         open_chat(focus)
         paste(channel or text)
         tap(keyboard.Key.enter)
@@ -536,6 +546,7 @@ def stop_recording():
         show("Transcribing...", "#f5b041")
     except queue.Full:
         log("[skip] still processing the previous message")
+        show("Still sending the last message", "#ff6b6b", 1500)  # else "Listening..." would stay on screen
 
 
 ptt_held = False  # key auto-repeat sends many "down"s; only the first counts (matters for toggle mode)
@@ -564,7 +575,8 @@ def note(status: str, text: str):
 
 
 def clean(text: str) -> "str | None":
-    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text.replace("|", ""))  # '|' starts WoW colour/link codes; never speech
+    text = "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf")).strip()  # no NUL / RTL tricks
     if not text or text.lower() in HALLUCINATIONS:
         return None
     # Whisper can parrot its vocab hint on noise; a hint-only result isn't speech.
@@ -589,6 +601,10 @@ def clean(text: str) -> "str | None":
         cmd = text.split(" ", 1)[0].lower()
         if cmd not in ALLOWED_SLASH:
             log(f"[blocked] slash command not allowed: {cmd}")
+            return None
+        channel, body = split_channel(text)
+        if channel and body.lstrip().startswith("/"):  # the body is sent as its own chat line, so it must not be a command
+            log("[blocked] the message after the channel starts with '/'")
             return None
     if len(text) > MAX_CHARS:
         log(f"[trim] {len(text)} chars -> {MAX_CHARS}")
@@ -680,6 +696,7 @@ def download_cuda_libs():
     import tempfile
     import urllib.request
     import zipfile
+    from urllib.parse import urlparse
     for pkg in CUDA_PACKAGES:
         with urllib.request.urlopen(f"https://pypi.org/pypi/{pkg}/json", timeout=30) as r:
             releases = json.load(r)["releases"]
@@ -687,6 +704,9 @@ def download_cuda_libs():
         wheel = next(u for v in sorted((v for v in releases if re.fullmatch(r"[\d.]+", v)),
                                        key=lambda v: [int(x) for x in v.split(".")], reverse=True)
                      for u in releases[v] if u["filename"].endswith("win_amd64.whl"))
+        url = urlparse(wheel["url"])
+        if url.scheme != "https" or url.hostname != "files.pythonhosted.org":  # PyPI's file host only
+            raise RuntimeError(f"{pkg}: unexpected download address {wheel['url']}")
         tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".whl")
         try:
             got, last, digest = 0, -1, hashlib.sha256()
@@ -735,6 +755,27 @@ def fetch_model(name: str) -> str:
 load_gen = 0
 
 
+def stub_av():
+    """The exe is built without PyAV/ffmpeg (about 67 MB). faster-whisper imports it at load time but only uses
+    it to decode audio *files*; SayCast hands it audio from memory, so an empty stand-in module is enough."""
+    if importlib.util.find_spec("av") is None:
+        sys.modules["av"] = types.ModuleType("av")
+
+
+def modelcheck():
+    """--modelcheck: load the default model and transcribe 2 s of silence, then exit. Verifies a built exe
+    end to end without starting the tray, input hooks or microphone."""
+    try:
+        stub_av()
+        from faster_whisper import WhisperModel
+        m = WhisperModel(fetch_model("small.en"), device="cpu", compute_type="int8")
+        list(m.transcribe(np.zeros(2 * SAMPLE_RATE, dtype="float32"), language="en", vad_filter=True, beam_size=1)[0])
+        print("modelcheck ok")
+    except Exception as e:
+        print(f"modelcheck FAILED: {e!r}")
+        sys.exit(1)
+
+
 def reload_model():
     """(Re)load the speech model on a background thread. GPU falls back to CPU on any failure."""
     global load_gen
@@ -752,6 +793,7 @@ def reload_model():
                 if not cuda_ready():
                     download_cuda_libs()
                 add_cuda_to_path()
+            stub_av()
             from faster_whisper import WhisperModel
             path = fetch_model(model_name())
             show("Loading speech model...", "#5dade2")
@@ -805,11 +847,20 @@ def on_click(x, y, button, pressed):
 
 
 mouse_listener = kb_listener = None
-esc_swallowed = False
 hook_q: "queue.SimpleQueue[bool]" = queue.SimpleQueue()
-# True while a talk-button press was swallowed. The press that PICKS the button reaches Windows, so its
-# release must too, or Windows thinks the button is stuck down and clicks stop working.
-swallowed = {"mouse": False, "key": False}
+press_mode: dict = {}  # (device, id) -> "swallow" | "pass" for the physical press in progress
+
+
+def route(ident, is_talk: bool, down: bool) -> bool:
+    """True = swallow this event. Decided once when a press starts and kept until its release (key auto-repeat
+    included), so Windows sees a whole press or none of it. A half-seen press leaves the button stuck down and
+    clicks stop working, e.g. when the press that PICKS the talk button is still held after the pick."""
+    mode = press_mode.get(ident)
+    if down and mode is None:
+        mode = press_mode[ident] = "swallow" if (is_talk and not capture_cb) else "pass"
+    if not down:
+        press_mode.pop(ident, None)
+    return mode == "swallow"
 
 
 def release_talk_button():
@@ -839,39 +890,32 @@ def hook_worker():
 
 def mouse_filter(msg, data):
     """Runs inside the OS hook: take the talk button for ourselves so WoW never sees it."""
-    if capture_cb:
-        return True
-    down = None
-    if ptt in (mouse.Button.x1, mouse.Button.x2) and msg in (0x20B, 0x20C):  # WM_XBUTTONDOWN/UP
-        if (data.mouseData >> 16) & 0xFFFF == (1 if ptt == mouse.Button.x1 else 2):
-            down = msg == 0x20B
-    elif ptt == mouse.Button.middle and msg in (0x207, 0x208):  # WM_MBUTTONDOWN/UP
-        down = msg == 0x207
-    if down is not None and (down or swallowed["mouse"]):  # a release is only swallowed if its press was
-        swallowed["mouse"] = down
-        hook_q.put(down)
-        mouse_listener.suppress_event()
+    btn = None
+    if msg in (0x20B, 0x20C):  # WM_XBUTTONDOWN/UP
+        btn = {1: mouse.Button.x1, 2: mouse.Button.x2}.get((data.mouseData >> 16) & 0xFFFF)
+    elif msg in (0x207, 0x208):  # WM_MBUTTONDOWN/UP
+        btn = mouse.Button.middle
+    if btn is not None:
+        down = msg in (0x20B, 0x207)
+        if route(("m", btn), btn == ptt, down):
+            hook_q.put(down)
+            mouse_listener.suppress_event()
     return True
 
 
 def key_filter(msg, data):
     """Swallow the talk key, and Esc while the cancel window is open, so WoW never sees them."""
-    global esc_swallowed
-    if capture_cb or msg not in (0x100, 0x101, 0x104, 0x105):  # key down/up (+ sys variants)
+    if msg not in (0x100, 0x101, 0x104, 0x105):  # key down/up (+ sys variants)
         return True
     down = msg in (0x100, 0x104)
-    if data.vkCode == 0x1B:
-        if down and cancel_armed.is_set():
-            esc_swallowed = True
-            cancel_flag.set()
-            kb_listener.suppress_event()
-        if not down and esc_swallowed:
-            esc_swallowed = False
+    if data.vkCode == 0x1B:  # Esc cancels a pending send, but only if it was pressed while the window was open
+        if route(("k", 0x1B), cancel_armed.is_set(), down):
+            if down:
+                cancel_flag.set()
             kb_listener.suppress_event()
         return True
     vk = getattr(ptt, "vk", None) or getattr(getattr(ptt, "value", None), "vk", None)
-    if vk is not None and data.vkCode == vk and (down or swallowed["key"]):
-        swallowed["key"] = down
+    if route(("k", data.vkCode), vk is not None and data.vkCode == vk, down):
         hook_q.put(down)
         kb_listener.suppress_event()
     return True
@@ -1436,11 +1480,11 @@ def selftest():
     old_ptt, old_ml = ptt, mouse_listener
     ptt, mouse_listener = mouse.Button.x1, SimpleNamespace(suppress_event=lambda: hits.append(1))
     ev = SimpleNamespace(mouseData=1 << 16)  # XBUTTON1
-    mouse_filter(0x20C, ev)  # release of the press that PICKED the button: must reach Windows
+    mouse_filter(0x20C, ev)  # release of a press we never saw (the one that PICKED the button): must reach Windows
     assert not hits
     mouse_filter(0x20B, ev)
     mouse_filter(0x20C, ev)  # normal press + release: both swallowed
-    assert len(hits) == 2 and not swallowed["mouse"]
+    assert len(hits) == 2 and not press_mode
     ptt, mouse_listener = old_ptt, old_ml
     assert str_to_ptt(ptt_to_str(mouse.Button.x1)) == mouse.Button.x1
     assert str_to_ptt(ptt_to_str(keyboard.Key.f13)) == keyboard.Key.f13
@@ -1457,6 +1501,13 @@ def selftest():
     assert clean("slash whisper Bob, thanks for the heal") == "/w Bob thanks for the heal"
     assert clean("slash raid") is None and clean("slash whisper Bob") is None
     assert clean("slash cast fireball") == "slash cast fireball"  # unknown words stay plain chat text
+    # the text after a channel is sent as its own chat line, so it may never be a command
+    assert clean("/s /script x") is None and clean("/p /cast fireball") is None and clean("/w Bob /run x") is None
+    assert _fake_send("/s /script x") == ([], False)
+    assert clean("hi |cffff0000red|r") == "hi cffff0000redr"  # no WoW colour/link escape codes
+    cfg["replacements"] = {"boom": "/cast Fireball"}
+    assert clean("slash party boom") is None  # a shortcut can't smuggle a command in either
+    cfg["replacements"] = {}
     cfg["replacements"] = parse_shortcuts("inc = Incoming!\n junk line \nready check = Ready check, please\n= x")
     assert cfg["replacements"] == {"inc": "Incoming!", "ready check": "Ready check, please"}
     assert clean("ok inc from the left") == "ok Incoming! from the left"
@@ -1516,5 +1567,7 @@ def main():
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
+    elif "--modelcheck" in sys.argv:
+        modelcheck()
     else:
         main()

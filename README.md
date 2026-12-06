@@ -26,6 +26,13 @@ SayCast is an independent fan project. It is not affiliated with or endorsed by 
 2. First run: press the mouse side button or key you want to hold to talk (the forward side button, X2, is a good pick: browsers use it less than the back button). SayCast swallows that button system-wide while it runs, so WoW (and other apps) never see it.
 3. In WoW: hold the button, speak, release. You get ~1 second to cancel (Esc, or press the talk button again), then it opens chat, pastes, and presses Enter.
 
+### Pick the chat channel by voice
+Start with **"slash" + a channel** and SayCast sends the rest to that channel, whatever your chat box is set to:
+
+> "Slash party, don't pull anything, we're waiting for mages" sends `/p don't pull anything, we're waiting for mages`
+
+Channels: `say`, `party`, `guild`, `raid`, `yell`, `instance`, `officer`, `reply`, `one` to `five` (or `1` to `5`), and `whisper`/`tell` followed by a name ("slash whisper Bob thanks for the heal"). Anything else after "slash" (like "slash cast") is just sent as ordinary chat text, never as a command.
+
 Left-click the tray icon for **Settings**:
 
 | Setting | Notes |

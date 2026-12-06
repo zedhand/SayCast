@@ -103,7 +103,8 @@ VOCAB = (
     "Shadowfang Keep, Scarlet Monastery, Stratholme, Scholomance, Blackrock Depths, Dire Maul, "
     "Molten Core, Onyxia, Blackwing Lair, Zul'Gurub, Naxxramas, Karazhan, Gruul, Serpentshrine, "
     "Black Temple, Sunwell, Ulduar, Icecrown Citadel, heroic, mythic, raid, dungeon, guild, "
-    "whisper, invite, Warsong Gulch, Arathi Basin, Alterac Valley, PvP, PvE, GM."
+    "whisper, invite, Warsong Gulch, Arathi Basin, Alterac Valley, PvP, PvE, GM. "
+    "Slash party, slash guild, slash raid, slash say, slash yell, slash whisper."
 )
 
 # Fix capitalisation / spelling of things Whisper tends to write phonetically.
@@ -115,6 +116,15 @@ REPLACEMENTS = {
     "boe": "BoE", "bop": "BoP", "bwl": "BWL", "zg": "ZG", "ssc": "SSC", "icc": "ICC",
     "tonk": "tank", "tonks": "tanks",
 }
+
+
+# Say "slash party ..." to pick the chat channel by voice. Only channels in ALLOWED_SLASH are possible,
+# so "slash cast ..." stays plain text and can never become a command.
+CHANNELS = {"say": "/s", "party": "/p", "guild": "/g", "raid": "/ra", "yell": "/y", "instance": "/i",
+            "officer": "/o", "reply": "/r", "whisper": "/w", "tell": "/w",
+            "one": "/1", "two": "/2", "three": "/3", "four": "/4", "five": "/5",
+            "1": "/1", "2": "/2", "3": "/3", "4": "/4", "5": "/5"}
+CHANNEL_RE = re.compile(r"^(?:forward\s+)?slash\s+(" + "|".join(CHANNELS) + r")\b[\s,.:;!?-]*(.*)$", re.I | re.S)
 
 
 def load_glossary() -> "re.Pattern | None":
@@ -492,6 +502,17 @@ def clean(text: str) -> "str | None":
         text = GLOSSARY_RE.sub(lambda m: GLOSSARY[m.group(0).lower()], text)
     for heard, written in {**REPLACEMENTS, **cfg["replacements"]}.items():
         text = re.sub(rf"\b{re.escape(heard)}\b", written, text, flags=re.I)
+    m = CHANNEL_RE.match(text)  # "slash party don't pull" -> "/p don't pull"
+    if m:
+        cmd, rest = CHANNELS[m.group(1).lower()], m.group(2).strip()
+        if cmd == "/w":  # whisper needs "name message"; Whisper often writes "Bob, hello"
+            rest = re.sub(r"^(\w+)[,.:;]\s*", r"\1 ", rest)
+            if not re.match(r"\w+\s+\S", rest):
+                rest = ""
+        if not rest:
+            log(f"[not sent] '{m.group(1)}' channel with no message")
+            return None
+        text = f"{cmd} {rest}"
     if text.startswith("/"):
         cmd = text.split(" ", 1)[0].lower()
         if cmd not in ALLOWED_SLASH:
@@ -1274,6 +1295,11 @@ def selftest():
     assert _type_ok(None, "mouse:x1") and not _type_ok({}, "x")
     assert clean("l f m heroic dps and tank") == "LFM heroic DPS and tank"
     assert GLOSSARY_RE and clean("pull los then bta gear") == "pull LoS then BtA gear", clean("pull los then bta gear")
+    assert clean("Slash party, don't pull anything we're waiting for mages.") == "/p don't pull anything we're waiting for mages."
+    assert clean("slash guild gg") == "/g GG" and clean("forward slash two hi") == "/2 hi"
+    assert clean("slash whisper Bob, thanks for the heal") == "/w Bob thanks for the heal"
+    assert clean("slash raid") is None and clean("slash whisper Bob") is None
+    assert clean("slash cast fireball") == "slash cast fireball"  # unknown words stay plain chat text
     for plain in ("how do I tow the cow to the map", "set bonus and hard res", "the mod is a rap and a pom"):
         assert clean(plain) == plain, clean(plain)  # glossary must never recase ordinary words
     assert clean("/cast Fireball") is None

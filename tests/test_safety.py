@@ -108,5 +108,75 @@ class NoStuckButtons(unittest.TestCase):
         s.ptt = None
 
 
+class Watchdog(unittest.TestCase):
+    """A talk button that Windows thinks is held, with no press in progress, must be released within ~1 s."""
+
+    def setUp(self):
+        self.calls = []
+        self.state = {"down": True}
+        s.user32 = SimpleNamespace(GetAsyncKeyState=lambda v: -1 if self.state["down"] else 0,
+                                   mouse_event=lambda *a: self.calls.append(a), keybd_event=lambda *a: self.calls.append(a))
+        s.ptt = mouse.Button.x1
+        s.press_mode.clear()
+
+    def tearDown(self):
+        s.user32 = __import__("ctypes").windll.user32
+        s.ptt = None
+        s.press_mode.clear()
+
+    def test_stuck_button_is_released_with_our_marker(self):
+        n = 0
+        for _ in range(2):
+            n = s.watchdog_tick(n)
+        self.assertEqual(self.calls, [])  # needs ~0.75 s of "stuck" in a row, not one glance
+        n = s.watchdog_tick(n)
+        self.assertEqual(n, 0)
+        self.assertEqual(self.calls, [(0x100, 0, 0, 1, s.MAGIC)])  # XBUTTON1 up, tagged so our hook ignores it
+
+    def test_a_real_press_in_progress_is_never_touched(self):
+        s.press_mode[("m", mouse.Button.x1)] = ("swallow", __import__("time").monotonic())
+        n = 0
+        for _ in range(20):
+            n = s.watchdog_tick(n)
+        self.assertEqual(self.calls, [])
+
+    def test_a_lost_release_does_not_hide_a_stuck_button_forever(self):
+        s.press_mode[("m", mouse.Button.x1)] = ("swallow", __import__("time").monotonic() - 3600)
+        n = 0
+        for _ in range(3):
+            n = s.watchdog_tick(n)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_nothing_happens_when_the_button_is_up(self):
+        self.state["down"] = False
+        n = 0
+        for _ in range(10):
+            n = s.watchdog_tick(n)
+        self.assertEqual(self.calls, [])
+
+    def test_our_own_release_is_ignored_by_the_hook(self):
+        s.mouse_listener = SimpleNamespace(suppress_event=lambda: self.calls.append("SUPPRESSED"))
+        s.press_mode[("m", mouse.Button.x1)] = ("swallow", __import__("time").monotonic())
+        s.mouse_filter(0x20C, SimpleNamespace(mouseData=1 << 16, dwExtraInfo=s.MAGIC))
+        self.assertEqual(self.calls, [])
+
+
+class Rebinding(unittest.TestCase):
+    def test_picking_a_button_runs_off_the_hook_thread(self):
+        import threading
+        done = threading.Event()
+        seen = {}
+        def cb(x):
+            seen["thread"] = threading.current_thread()
+            seen["x"] = x
+            done.set()
+        s.capture_cb = cb
+        s.on_click(0, 0, mouse.Button.x1, True)
+        self.assertIsNone(s.capture_cb)  # cleared at once, so a second event can't pick twice
+        self.assertTrue(done.wait(2))
+        self.assertIsNot(seen["thread"], threading.current_thread())  # never inside the input-hook callback
+        self.assertEqual(seen["x"], mouse.Button.x1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

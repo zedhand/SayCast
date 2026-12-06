@@ -81,7 +81,7 @@ DEFAULTS = {
     "language": "en",            # spoken language code, or "auto"; non-English uses the multilingual models
     "check_updates": False,      # opt-in: ask github.com for a newer release on start
 }
-VERSION = "1.0.3"                # must match the release tag (v1.0.3); CI checks this
+VERSION = "1.0.4"                # must match the release tag (v1.0.4); CI checks this
 RELEASES_API = "https://api.github.com/repos/zedhand/SayCast/releases/latest"
 MAX_CHARS = 255                  # WoW chat limit; longer text is trimmed, never split
 CALIBRATE_KEY = "c"              # used with Ctrl+Alt
@@ -838,11 +838,20 @@ def finish_capture(x):
     notify(f"Talk button set to {cfg['ptt']}. Unbind it in WoW if WoW uses it.")
 
 
+def hand_off_capture(x):
+    """Picking a new talk button must NOT run inside the input hook. pynput calls on_click synchronously from the
+    mouse hook, and picking saves settings and pops a tray notification (a cross-process call into Explorer).
+    While a hook callback is busy Windows delivers no mouse or key input to ANY program, so a slow or stuck
+    call there freezes the whole desktop's mouse. Do the work on a separate thread instead."""
+    global capture_cb
+    cb, capture_cb = capture_cb, None
+    if cb:
+        threading.Thread(target=cb, args=(x,), daemon=True).start()
+
+
 def on_click(x, y, button, pressed):
-    if capture_cb:
-        if pressed and button not in (mouse.Button.left, mouse.Button.right):
-            capture_cb(button)
-        return
+    if capture_cb and pressed and button not in (mouse.Button.left, mouse.Button.right):
+        hand_off_capture(button)
     # the talk button itself is handled (and swallowed) in mouse_filter below
 
 
@@ -857,26 +866,65 @@ def route(ident, is_talk: bool, down: bool) -> bool:
     clicks stop working, e.g. when the press that PICKS the talk button is still held after the pick."""
     mode = press_mode.get(ident)
     if down and mode is None:
-        mode = press_mode[ident] = "swallow" if (is_talk and not capture_cb) else "pass"
+        mode = press_mode[ident] = ("swallow" if (is_talk and not capture_cb) else "pass", time.monotonic())
     if not down:
         press_mode.pop(ident, None)
-    return mode == "swallow"
+    return bool(mode) and mode[0] == "swallow"
+
+
+MAGIC = 0x53415943  # "SAYC": tags the release events we inject ourselves so our own hook ignores them
+
+
+def talk_vk():
+    """Virtual-key code of the talk button as GetAsyncKeyState sees it, or None."""
+    if isinstance(ptt, mouse.Button):
+        return {mouse.Button.x1: 5, mouse.Button.x2: 6, mouse.Button.middle: 4}.get(ptt)
+    return getattr(ptt, "vk", None) or getattr(getattr(ptt, "value", None), "vk", None)
 
 
 def release_talk_button():
-    """Safety net on exit: if Windows still thinks the talk button is held, release it."""
+    """If Windows thinks the talk button is held down, send the missing release. Used on exit and by the watchdog."""
     try:
-        if isinstance(ptt, mouse.Button):
-            vk, up, data = {mouse.Button.x1: (5, 0x100, 1), mouse.Button.x2: (6, 0x100, 2),
-                            mouse.Button.middle: (4, 0x40, 0)}.get(ptt, (None, 0, 0))
-            if vk and user32.GetAsyncKeyState(vk) < 0:
-                user32.mouse_event(up, 0, 0, data, 0)
-        else:
-            vk = getattr(ptt, "vk", None) or getattr(getattr(ptt, "value", None), "vk", None)
-            if vk and user32.GetAsyncKeyState(vk) < 0:
-                user32.keybd_event(vk, 0, 2, 0)  # KEYEVENTF_KEYUP
+        vk = talk_vk()
+        if vk and user32.GetAsyncKeyState(vk) < 0:
+            if isinstance(ptt, mouse.Button):
+                up, data = {5: (0x100, 1), 6: (0x100, 2), 4: (0x40, 0)}[vk]  # XUP / MIDDLEUP
+                user32.mouse_event(up, 0, 0, data, MAGIC)
+            else:
+                user32.keybd_event(vk, 0, 2, MAGIC)  # KEYEVENTF_KEYUP
+            return True
     except Exception as e:
-        log(f"[exit] couldn't release the talk button: {e}")
+        log(f"[heal] couldn't release the talk button: {e}")
+    return False
+
+
+def watchdog_tick(suspect: int) -> int:
+    """One check of the stuck-button watchdog; returns the new 'suspicious in a row' count. If Windows says the
+    talk button is down but no press of it is in progress, that is a stuck button: release it after ~0.75 s."""
+    vk = talk_vk()
+    ident = ("m", ptt) if isinstance(ptt, mouse.Button) else ("k", vk)
+    entry = press_mode.get(ident)
+    if entry and time.monotonic() - entry[1] > cfg["max_record"] + 5:
+        press_mode.pop(ident, None)  # a release we never saw: don't let it hide a stuck button forever
+        entry = None
+    if vk and not entry and user32.GetAsyncKeyState(vk) < 0:
+        suspect += 1
+        if suspect >= 3:
+            if release_talk_button():
+                log("[heal] the talk button was stuck down in Windows; released it")
+            return 0
+        return suspect
+    return 0
+
+
+def stuck_watchdog():
+    suspect = 0
+    while True:
+        time.sleep(0.25)
+        try:
+            suspect = watchdog_tick(suspect)
+        except Exception as e:
+            log(f"[heal] watchdog error: {e}")
 
 
 def hook_worker():
@@ -890,6 +938,8 @@ def hook_worker():
 
 def mouse_filter(msg, data):
     """Runs inside the OS hook: take the talk button for ourselves so WoW never sees it."""
+    if getattr(data, "dwExtraInfo", 0) == MAGIC:  # our own injected release: always let it through
+        return True
     btn = None
     if msg in (0x20B, 0x20C):  # WM_XBUTTONDOWN/UP
         btn = {1: mouse.Button.x1, 2: mouse.Button.x2}.get((data.mouseData >> 16) & 0xFFFF)
@@ -897,6 +947,11 @@ def mouse_filter(msg, data):
         btn = mouse.Button.middle
     if btn is not None:
         down = msg in (0x20B, 0x207)
+        stamp = getattr(data, "time", None)  # when Windows created the event (ms since boot)
+        if stamp is not None and btn == ptt:
+            lag = (kernel32.GetTickCount() - stamp) & 0xFFFFFFFF
+            if 150 < lag < 0x7FFFFFFF:  # a "negative" lag is just clock resolution
+                log(f"[hook] slow input hook: the talk button event reached us {lag} ms late")
         if route(("m", btn), btn == ptt, down):
             hook_q.put(down)
             mouse_listener.suppress_event()
@@ -905,7 +960,7 @@ def mouse_filter(msg, data):
 
 def key_filter(msg, data):
     """Swallow the talk key, and Esc while the cancel window is open, so WoW never sees them."""
-    if msg not in (0x100, 0x101, 0x104, 0x105):  # key down/up (+ sys variants)
+    if msg not in (0x100, 0x101, 0x104, 0x105) or getattr(data, "dwExtraInfo", 0) == MAGIC:  # key down/up (+ sys)
         return True
     down = msg in (0x100, 0x104)
     if data.vkCode == 0x1B:  # Esc cancels a pending send, but only if it was pressed while the window was open
@@ -936,10 +991,10 @@ def on_key_press(key):
     if key in CTRL_KEYS or key in ALT_KEYS:
         held_mods.add(key)
     if capture_cb:
-        capture_cb(None if key == keyboard.Key.esc else key)
+        hand_off_capture(None if key == keyboard.Key.esc else key)
         return
     if is_calibrate_key(key):
-        calibrate_click()
+        threading.Thread(target=calibrate_click, daemon=True).start()  # it notifies/saves: keep it out of the hook
 
 
 def on_key_release(key):
@@ -1421,6 +1476,7 @@ def setup(icon):
     mouse_listener.start()
     kb_listener.start()
     threading.Thread(target=hook_worker, daemon=True).start()
+    threading.Thread(target=stuck_watchdog, daemon=True).start()
     try:
         open_stream()  # startup check only; the mic is closed again until you talk
         close_stream()
@@ -1539,6 +1595,7 @@ def selftest():
 
 
 def main():
+    sys.setswitchinterval(0.001)  # let the input-hook thread get the interpreter lock back within ~1 ms
     # one copy at a time (the handle must stay alive for the whole run)
     global _mutex
     _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "SayCast-single-instance")

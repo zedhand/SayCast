@@ -83,7 +83,7 @@ DEFAULTS = {
     "release_tail": 0.2,         # keep listening this long after you let go, so the last word isn't clipped
     "practice": False,           # show what would be typed, but type nothing (safe way to try channels/whispers)
 }
-VERSION = "1.0.6"                # must match the release tag (v1.0.6); CI checks this
+VERSION = "1.0.7"
 RELEASES_API = "https://api.github.com/repos/zedhand/SayCast/releases/latest"
 
 

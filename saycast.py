@@ -81,7 +81,7 @@ DEFAULTS = {
     "language": "en",            # spoken language code, or "auto"; non-English uses the multilingual models
     "check_updates": False,      # opt-in: ask github.com for a newer release on start
 }
-VERSION = "1.0.4"                # must match the release tag (v1.0.4); CI checks this
+VERSION = "1.0.5"                # must match the release tag (v1.0.5); CI checks this
 RELEASES_API = "https://api.github.com/repos/zedhand/SayCast/releases/latest"
 
 

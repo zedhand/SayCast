@@ -601,14 +601,12 @@ def clean(text: str) -> "str | None":
     m = CHANNEL_RE.match(text)  # "slash party don't pull" -> "/p don't pull"
     if m:
         cmd, rest = CHANNELS[m.group(1).lower()], m.group(2).strip()
-        if cmd == "/w":  # whisper needs "name message"; Whisper often writes "Bob, hello"
+        if cmd == "/w":  # a whisper needs a name; Whisper often writes "Bob, hello"
             rest = re.sub(r"^(\w+)[,.:;]\s*", r"\1 ", rest)
-            if not re.match(r"\w+\s+\S", rest):
-                rest = ""
-        if not rest:
-            log(f"[not sent] '{m.group(1)}' channel with no message")
-            return None
-        text = f"{cmd} {rest}"
+            if not re.match(r"\w", rest):
+                log("[not sent] whisper needs a name")
+                return None
+        text = f"{cmd} {rest}".rstrip()  # channel only ("slash guild") just switches the chat box; no message is sent
     if text.startswith("/"):
         cmd = text.split(" ", 1)[0].lower()
         if cmd not in ALLOWED_SLASH:
@@ -1568,7 +1566,10 @@ def selftest():
     assert clean("Slash party, don't pull anything we're waiting for mages.") == "/p don't pull anything we're waiting for mages."
     assert clean("slash guild gg") == "/g GG" and clean("forward slash two hi") == "/2 hi"
     assert clean("slash whisper Bob, thanks for the heal") == "/w Bob thanks for the heal"
-    assert clean("slash raid") is None and clean("slash whisper Bob") is None
+    assert clean("Slash guild.") == "/g" and clean("slash raid") == "/ra" and clean("slash whisper Bob") == "/w Bob"
+    assert clean("slash whisper") is None  # a whisper needs a name
+    assert _fake_send("/g") == (["ENTER", "PASTE:/g", "ENTER"], True)  # channel only: switch the box, send no message
+    assert _fake_send("/w Bob") == (["ENTER", "PASTE:/w Bob", "ENTER"], True)
     # the short names WoW uses: "slash g", "Slash G." etc.
     assert clean("slash g hello guild") == "/g hello guild" and clean("Slash G. hello") == "/g hello"
     assert clean("slash s hi there") == "/s hi there" and clean("slash p pull in 5") == "/p pull in 5"

@@ -78,7 +78,7 @@ DEFAULTS = {
     "language": "en",            # spoken language code, or "auto"; non-English uses the multilingual models
     "check_updates": False,      # opt-in: ask github.com for a newer release on start
 }
-VERSION = "1.0.1"                # must match the release tag (v1.0.1); CI checks this
+VERSION = "1.0.2"                # must match the release tag (v1.0.2); CI checks this
 RELEASES_API = "https://api.github.com/repos/zedhand/SayCast/releases/latest"
 MAX_CHARS = 255                  # WoW chat limit; longer text is trimmed, never split
 CALIBRATE_KEY = "c"              # used with Ctrl+Alt
@@ -427,12 +427,13 @@ def split_channel(text: str):
     return None, text
 
 
-def send_to_chat(text: str):
+def send_to_chat(text: str) -> bool:
+    """Types the line into WoW chat. False if it could not be sent (the caller must not say 'Sent')."""
     focus = cfg["chat_focus"]
     if focus == "click" and not click_point:
         notify("Click mode is on but not set up: hover the chat line, press Ctrl+Alt+C")
         beep(330, 150)
-        return
+        return False
     old_clip = None
     try:
         old_clip = pyperclip.paste()
@@ -463,11 +464,12 @@ def send_to_chat(text: str):
         if channel:
             if not wow_is_foreground():
                 log("[not sent] WoW lost focus after switching channel")
-                return
+                return False
             open_chat("click" if focus == "click" else "enter")  # "I open chat myself" can't help on the 2nd open
             paste(body)
             tap(keyboard.Key.enter)
             time.sleep(0.1)
+        return True
     finally:  # shortcut: restores text only; a copied image/file is not kept
         if old_clip is not None:
             pyperclip.copy(old_clip)
@@ -633,7 +635,11 @@ def worker():
                 show("Not sent: WoW isn't the active window", "#ff6b6b", 2000)
                 beep(330, 150)
                 continue
-            send_to_chat(text)
+            if not send_to_chat(text):
+                note("not sent", text)
+                show("Not sent (see the log)", "#ff6b6b", 2000)
+                beep(330, 150)
+                continue
             note("sent", text)
             show(f"Sent: {text}", "#58d68d", 1500)
             beep(1320, 50)
@@ -1394,8 +1400,8 @@ def clean_stale_temp():
             shutil.rmtree(d, ignore_errors=True)
 
 
-def _fake_send(text: str, focus: str = "enter") -> list:
-    """Run send_to_chat against a fake keyboard, clipboard and clock; returns the keystrokes (self-test)."""
+def _fake_send(text: str, focus: str = "enter", wow_active: bool = True) -> tuple:
+    """Run send_to_chat against a fake keyboard, clipboard and clock; returns (keystrokes, result) (self-test)."""
     global time, pyperclip, tap, kb, wow_is_foreground
     from contextlib import nullcontext
     from types import SimpleNamespace
@@ -1405,13 +1411,13 @@ def _fake_send(text: str, focus: str = "enter") -> list:
     pyperclip = SimpleNamespace(paste=lambda: "old", copy=lambda s: clip.__setitem__(0, s))
     tap = lambda k: keys.append("ENTER" if k == keyboard.Key.enter else "PASTE:" + clip[0])  # noqa: E731
     kb = SimpleNamespace(pressed=lambda k: nullcontext())
-    wow_is_foreground = lambda: True  # noqa: E731
+    wow_is_foreground = lambda: wow_active  # noqa: E731
     cfg["chat_focus"] = focus
     try:
-        send_to_chat(text)
+        ok = send_to_chat(text)
     finally:
         time, pyperclip, tap, kb, wow_is_foreground, cfg["chat_focus"] = saved
-    return keys
+    return keys, ok
 
 
 def selftest():
@@ -1420,9 +1426,11 @@ def selftest():
     assert split_channel("hello /p") == (None, "hello /p") and split_channel("/s") == (None, "/s")
     assert split_channel("/w Bob") == (None, "/w Bob")
     # a channel line is two sends: Enter, "/p", Enter, then Enter, text, Enter
-    assert _fake_send("/p don't pull") == ["ENTER", "PASTE:/p", "ENTER", "ENTER", "PASTE:don't pull", "ENTER"]
-    assert _fake_send("/w Bob thanks") == ["ENTER", "PASTE:/w Bob", "ENTER", "ENTER", "PASTE:thanks", "ENTER"]
-    assert _fake_send("hello there") == ["ENTER", "PASTE:hello there", "ENTER"]  # plain text is unchanged
+    assert _fake_send("/p don't pull") == (["ENTER", "PASTE:/p", "ENTER", "ENTER", "PASTE:don't pull", "ENTER"], True)
+    assert _fake_send("/w Bob thanks") == (["ENTER", "PASTE:/w Bob", "ENTER", "ENTER", "PASTE:thanks", "ENTER"], True)
+    assert _fake_send("hello there") == (["ENTER", "PASTE:hello there", "ENTER"], True)  # plain text is unchanged
+    # WoW loses focus after the channel step: stop, send no text, and report failure (never "Sent")
+    assert _fake_send("/p hi", wow_active=False) == (["ENTER", "PASTE:/p", "ENTER"], False)
     from types import SimpleNamespace
     hits = []
     old_ptt, old_ml = ptt, mouse_listener

@@ -10,7 +10,7 @@ SayCast is a small Windows tray app for players who would rather talk than type 
 - **Easy.** One exe, one tray icon. First run asks you to press the button you want to talk with.
 - **Safe by design.** One message per press, chat channels only, WoW must be the active window, and a ~1 second cancel window before anything is sent.
 - **WoW-aware.** Whisper is primed with a built-in WoW vocabulary plus your own extra words (names, terms).
-- **Looks the part.** Minimal dark/light themes by default, plus five optional pixel-art themes (Parchment, Arcane, Fel, Frost, Ember) using the free Press Start 2P font. No Blizzard art or trademarks.
+- **Looks the part.** Minimal dark and light themes. No Blizzard art or trademarks.
 
 SayCast is an independent fan project. It is not affiliated with or endorsed by Blizzard Entertainment.
 
@@ -46,7 +46,7 @@ Left-click the tray icon for **Settings**:
 | Open chat by | Press Enter (default), click a saved spot on the chat line (set it with Ctrl+Alt+C while hovering it in WoW), or "I open chat" yourself |
 | Microphone | Picker with a live level meter |
 | Cancel window | Seconds you have to press Esc (or the talk button) before the line is typed. 0 = instant |
-| Theme | Minimal (dark/light) or one of five pixel themes |
+| Theme | Minimal dark or light |
 | Device | CPU, or NVIDIA GPU (downloads ~1 GB of CUDA libraries once into `%APPDATA%\SayCast\cuda`; falls back to CPU on failure) |
 | Speech model | `tiny.en`, `base.en`, `small.en` (default), `medium.en`, `large-v3-turbo` |
 | Language | English (default), Spanish, German, French, Portuguese, Italian, Russian, Korean, Chinese, or auto-detect. Non-English uses the multilingual model of the same size (a one-time download). The "slash party" channel words stay English |
@@ -119,4 +119,4 @@ Free and open source under the [MIT License](LICENSE). Use it, change it, share 
 
 ## Credits
 
-[faster-whisper](https://github.com/SYSTRAN/faster-whisper), [pynput](https://github.com/moses-palmer/pynput), [pystray](https://github.com/moses-palmer/pystray), [Press Start 2P](https://fonts.google.com/specimen/Press+Start+2P) (OFL).
+[faster-whisper](https://github.com/SYSTRAN/faster-whisper), [pynput](https://github.com/moses-palmer/pynput), [pystray](https://github.com/moses-palmer/pystray).

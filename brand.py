@@ -64,28 +64,13 @@ def write_ico(path: str):
         f.write(head + entries + b"".join(blobs))
 
 
-# font: family name used by Tk, pixel: square/chunky styling, size: font size (negative = pixels)
+# font: family name used by Tk, size: font size
 THEMES = {
-    "minimal": dict(label="Minimal (dark)", pixel=False, font="Segoe UI", size=10, border=1,
+    "minimal": dict(label="Minimal (dark)", font="Segoe UI", size=10, border=1,
                     bg="#15151c", panel="#1f1f29", field="#262633", fg="#ececf4", dim="#8b8ba3",
                     accent="#7b5cff", edge="#34344a", on_accent="#ffffff"),
-    "minimal-light": dict(label="Minimal (light)", pixel=False, font="Segoe UI", size=10, border=1,
+    "minimal-light": dict(label="Minimal (light)", font="Segoe UI", size=10, border=1,
                           bg="#f5f5f9", panel="#ffffff", field="#ffffff", fg="#1d1d2b", dim="#6b6b82",
                           accent="#6a4cf0", edge="#d0d0de", on_accent="#ffffff"),
-    "parchment": dict(label="Pixel - Parchment & Gold", pixel=True, font="Press Start 2P", size=-10, border=3,
-                      bg="#2a1c10", panel="#3b2815", field="#f1e0b4", fg="#f4e6c0", dim="#b79a63",
-                      accent="#f2c14e", edge="#8a6a2f", on_accent="#2a1c10", field_fg="#2a1c10"),
-    "arcane": dict(label="Pixel - Arcane", pixel=True, font="Press Start 2P", size=-10, border=3,
-                   bg="#120b26", panel="#1d1240", field="#0b0618", fg="#e6dcff", dim="#9a86d6",
-                   accent="#6ee7ff", edge="#5a3fb0", on_accent="#120b26"),
-    "fel": dict(label="Pixel - Fel", pixel=True, font="Press Start 2P", size=-10, border=3,
-                bg="#0a170c", panel="#102515", field="#050d07", fg="#d9ffc9", dim="#79b46a",
-                accent="#8dff3a", edge="#2f7a22", on_accent="#0a170c"),
-    "frost": dict(label="Pixel - Frost", pixel=True, font="Press Start 2P", size=-10, border=3,
-                  bg="#0a1830", panel="#10264a", field="#06101f", fg="#e3f4ff", dim="#7fa8cf",
-                  accent="#8fd8ff", edge="#2e5f9c", on_accent="#0a1830"),
-    "ember": dict(label="Pixel - Ember", pixel=True, font="Press Start 2P", size=-10, border=3,
-                  bg="#1f0c0a", panel="#341410", field="#120605", fg="#ffe6d6", dim="#c98b6e",
-                  accent="#ff8a2e", edge="#8f2c1a", on_accent="#1f0c0a"),
 }
 DEFAULT_THEME = "minimal"

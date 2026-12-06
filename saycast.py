@@ -68,7 +68,7 @@ DEFAULTS = {
     "device": "cpu",             # "cpu" or "cuda" (NVIDIA GPU; libraries download on first use)
     "cancel_window": 1.0,        # seconds to press Esc and cancel before sending; 0 = instant
     "chat_focus": "enter",       # "enter" (press Enter to open chat) | "click" (saved spot, Ctrl+Alt+C to set) | "none"
-    "theme": DEFAULT_THEME,      # minimal | minimal-light | parchment | arcane | fel | frost | ember
+    "theme": DEFAULT_THEME,      # minimal | minimal-light
     "beeps": True,
     "overlay": True,            # on-screen text for listening / what was heard / sent (no sound needed)
     "mode": "hold",              # "hold" = hold to talk | "toggle" = press once to start, again to stop
@@ -1040,14 +1040,6 @@ def theme() -> dict:
     return THEMES.get(cfg["theme"], THEMES[DEFAULT_THEME])
 
 
-def load_pixel_font():
-    """Register the bundled Press Start 2P font (SIL OFL) for this process only."""
-    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    path = os.path.join(base, "assets", "PressStart2P-Regular.ttf")
-    if os.path.exists(path):
-        ctypes.windll.gdi32.AddFontResourceExW(path, 0x10, 0)  # FR_PRIVATE
-
-
 def style_titlebar(w, T):
     """Colour the native title bar/border to match the theme (Windows 10 20H1+ dark mode, Windows 11 colours)."""
     def colorref(hexcol):
@@ -1060,9 +1052,9 @@ def style_titlebar(w, T):
         r, g, b = (int(T["bg"][i:i + 2], 16) for i in (1, 3, 5))
         dark = ctypes.c_int(1 if (r * 299 + g * 587 + b * 114) / 1000 < 128 else 0)
         dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), 4)  # dark caption buttons
-        for attr, col in ((35, T["panel"] if T["pixel"] else T["bg"]),  # caption
-                          (36, T["accent"] if T["pixel"] else T["fg"]),  # caption text
-                          (34, T["accent"] if T["pixel"] else T["edge"])):  # window border
+        for attr, col in ((35, T["bg"]),  # caption
+                          (36, T["fg"]),  # caption text
+                          (34, T["edge"])):  # window border
             c = ctypes.c_int(colorref(col))
             dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(c), 4)
     except Exception as e:
@@ -1095,11 +1087,11 @@ def apply_style(root, T):
           background=[("active", T["bg"])], foreground=[("active", T["accent"])])
     s.configure("Horizontal.TProgressbar", troughcolor=T["field"], background=T["accent"],
                 bordercolor=T["edge"], lightcolor=T["accent"], darkcolor=T["accent"])
-    s.configure("Title.TLabel", font=(T["font"], int(T["size"] * (2 if T["pixel"] else 1.8)), "bold"),
+    s.configure("Title.TLabel", font=(T["font"], int(T["size"] * 1.8), "bold"),
                 foreground=T["accent"])
     root.option_add("*TCombobox.font", font)
     root.option_add("*TSpinbox.font", font)
-    s.configure("Head.TLabel", font=(T["font"], int(T["size"] * (1.3 if T["pixel"] else 1.15)), "bold"),
+    s.configure("Head.TLabel", font=(T["font"], int(T["size"] * 1.15), "bold"),
                 foreground=T["accent"])
     s.configure("Dim.TLabel", foreground=T["dim"])
     root.option_add("*TCombobox*Listbox.background", T["field"])
@@ -1130,11 +1122,10 @@ class Overlay:
 
     def restyle(self):
         T = theme()
-        px = T["border"] if T["pixel"] else 1
         self.frame.config(bg=T["accent"])
-        self.lbl.config(bg=T["panel"] if T["pixel"] else "#1b1b24", fg=T["fg"],
-                        font=(T["font"], T["size"] - (4 if T["pixel"] else -6), "bold" if not T["pixel"] else "normal"))
-        self.lbl.pack_configure(padx=px, pady=px)
+        self.lbl.config(bg="#1b1b24", fg=T["fg"],
+                        font=(T["font"], T["size"] + 6, "bold"))
+        self.lbl.pack_configure(padx=1, pady=1)
 
     def show(self, text, color, ms):
         if self.job:
@@ -1229,10 +1220,6 @@ def open_settings_window():
         return
     T = theme()
     apply_style(root, T)
-    K = 0.66 if T["pixel"] else 1.0  # the pixel font is much wider, so use narrower fields
-
-    def cwid(n):
-        return max(8, int(n * K))
     w = settings_win = tk.Toplevel(root)
     w.title(f"SayCast {build_label()}")
     w.resizable(False, False)
@@ -1247,8 +1234,8 @@ def open_settings_window():
     head.pack(fill="x")
     w._logo = ImageTk.PhotoImage(logo(None, 2))
     ttk.Label(head, image=w._logo).pack(side="left", padx=(0, 8))
-    ttk.Label(head, text="SAYCAST" if T["pixel"] else "SayCast", style="Head.TLabel").pack(side="left")
-    tk.Frame(w, height=T["border"], bg=T["accent"]).pack(fill="x", padx=12, pady=(6, 0))
+    ttk.Label(head, text="SayCast", style="Head.TLabel").pack(side="left")
+    tk.Frame(w, height=1, bg=T["accent"]).pack(fill="x", padx=12, pady=(6, 0))
     f = ttk.Frame(w, padding=(12, 8, 12, 10))
     f.pack()
     r = [0]
@@ -1271,7 +1258,7 @@ def open_settings_window():
 
     def combo(key, labels, width=None):
         inv = {v: k for k, v in labels.items()}
-        c = ttk.Combobox(f, state="readonly", width=width or cwid(26), values=list(labels.values()))
+        c = ttk.Combobox(f, state="readonly", width=width or 26, values=list(labels.values()))
         c.set(labels.get(cfg[key], cfg[key]))
         c.bind("<<ComboboxSelected>>", lambda e: setcfg(key, inv[c.get()]))
         return c
@@ -1301,7 +1288,7 @@ def open_settings_window():
 
     def theme_changed(e):
         set_theme({v: k for k, v in theme_labels.items()}[th.get()])
-    th = ttk.Combobox(f, state="readonly", width=cwid(26), values=list(theme_labels.values()))
+    th = ttk.Combobox(f, state="readonly", width=26, values=list(theme_labels.values()))
     th.set(theme_labels.get(cfg["theme"], theme_labels[DEFAULT_THEME]))
     th.bind("<<ComboboxSelected>>", theme_changed)
     pair("Talk button", pf, "Theme", th)
@@ -1313,7 +1300,7 @@ def open_settings_window():
     except Exception as ex:
         notify(f"Can't open the microphone: {ex}")
     mics = ["(Windows default)"] + input_devices()
-    mic = ttk.Combobox(f, state="readonly", width=cwid(60), values=mics)
+    mic = ttk.Combobox(f, state="readonly", width=60, values=mics)
     mic.set(cfg["mic"] or mics[0])
 
     def mic_changed(e):
@@ -1327,18 +1314,18 @@ def open_settings_window():
     meter = ttk.Progressbar(f, maximum=100, length=200)
     row("Mic level", meter)
 
-    model = ttk.Combobox(f, state="readonly", width=cwid(26), values=MODELS)
+    model = ttk.Combobox(f, state="readonly", width=26, values=MODELS)
     model.set(cfg["model"])
     model.bind("<<ComboboxSelected>>", lambda e: (setcfg("model", model.get()), reload_model()))
     lang_inv = {v: k for k, v in LANGUAGES.items()}
-    lang = ttk.Combobox(f, state="readonly", width=cwid(26), values=list(LANGUAGES.values()))
+    lang = ttk.Combobox(f, state="readonly", width=26, values=list(LANGUAGES.values()))
     lang.set(LANGUAGES.get(cfg["language"], "English"))
     lang.bind("<<ComboboxSelected>>", lambda e: (setcfg("language", lang_inv[lang.get()]), reload_model()))
     pair("Speech model", model, "Language", lang)
 
     dev_labels = {"cpu": "CPU (works everywhere)", "cuda": "NVIDIA GPU (~1 GB download)"}
     dev_inv = {v: k for k, v in dev_labels.items()}
-    dev = ttk.Combobox(f, state="readonly", width=cwid(26), values=list(dev_labels.values()))
+    dev = ttk.Combobox(f, state="readonly", width=26, values=list(dev_labels.values()))
     dev.set(dev_labels.get(cfg["device"], dev_labels["cpu"]))
     dev.bind("<<ComboboxSelected>>", lambda e: (setcfg("device", dev_inv[dev.get()]), reload_model()))
     pair("Run speech on", dev, "Cancel window (s)", spin("cancel_window", 5, 0.5))
@@ -1357,19 +1344,19 @@ def open_settings_window():
 
     tf = ttk.Frame(f)  # extra words and shortcuts side by side
     ttk.Label(tf, text="Extra words (names)", style="Dim.TLabel").grid(row=0, column=0, sticky="w")
-    vocab = tk.Text(tf, width=cwid(31), height=3, wrap="word", insertbackground=T["accent"], **field_kw)
+    vocab = tk.Text(tf, width=31, height=3, wrap="word", insertbackground=T["accent"], **field_kw)
     vocab.insert("1.0", cfg["extra_vocab"])
     vocab.bind("<FocusOut>", lambda e: setcfg("extra_vocab", vocab.get("1.0", "end").strip()))
     vocab.grid(row=1, column=0, padx=(0, 12))
     ttk.Label(tf, text="Shortcuts: say = send", style="Dim.TLabel").grid(row=0, column=1, sticky="w")
-    shortcuts = tk.Text(tf, width=cwid(31), height=3, wrap="word", insertbackground=T["accent"], **field_kw)
+    shortcuts = tk.Text(tf, width=31, height=3, wrap="word", insertbackground=T["accent"], **field_kw)
     shortcuts.insert("1.0", "\n".join(f"{k} = {v}" for k, v in cfg["replacements"].items()))
     shortcuts.bind("<FocusOut>", lambda e: setcfg("replacements", parse_shortcuts(shortcuts.get("1.0", "end"))))
     shortcuts.grid(row=1, column=1)
     tf.grid(row=r[0], column=0, columnspan=4, sticky="w", pady=(8, 2))
     r[0] += 1
 
-    hist = tk.Listbox(f, width=cwid(68), height=4, activestyle="none", **field_kw)
+    hist = tk.Listbox(f, width=68, height=4, activestyle="none", **field_kw)
     row("Recent", hist)
 
     bf = ttk.Frame(f)
@@ -1436,7 +1423,6 @@ def gui_thread():
         ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp text on high-DPI screens
     except Exception:
         pass
-    load_pixel_font()
     gui_root = tk.Tk()
     gui_root.withdraw()
     overlay = Overlay(gui_root)
@@ -1606,14 +1592,14 @@ def setup(icon):
 
 def clean_stale_temp():
     """A killed or crashed one-file exe leaves its ~250 MB unpack folder in %TEMP%. We hold the
-    single-instance lock here, so any other SayCast folder (spotted by our font file) is stale."""
+    single-instance lock here, so any other SayCast folder (spotted by our build_info.txt) is stale."""
     if not getattr(sys, "frozen", False):
         return
     import glob
     import shutil
     mine = os.path.normcase(sys._MEIPASS)
     for d in glob.glob(os.path.join(os.path.dirname(mine), "_MEI*")):
-        if os.path.normcase(d) != mine and os.path.exists(os.path.join(d, "assets", "PressStart2P-Regular.ttf")):
+        if os.path.normcase(d) != mine and os.path.exists(os.path.join(d, "build_info.txt")):
             shutil.rmtree(d, ignore_errors=True)
 
 

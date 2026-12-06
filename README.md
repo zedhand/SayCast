@@ -33,6 +33,8 @@ Start with **"slash" + a channel** and SayCast sends the rest to that channel, w
 
 Channels: `say`, `party`, `guild`, `raid`, `yell`, `instance`, `officer`, `reply`, `one` to `five` (or `1` to `5`), and `whisper`/`tell` followed by a name ("slash whisper Bob thanks for the heal"). Anything else after "slash" (like "slash cast") is just sent as ordinary chat text, never as a command.
 
+WoW needs the channel and the text as separate sends, so SayCast types `Enter`, `/p`, `Enter`, then `Enter`, your text, `Enter`. The first step only switches channel and sends no message. Your chat box then stays on that channel until you switch it, which is normal WoW behaviour.
+
 Left-click the tray icon for **Settings**:
 
 | Setting | Notes |
@@ -54,7 +56,7 @@ Settings save as you change them. The tray menu also has Pause and Quit.
 
 ## Safety rules (on purpose)
 
-- One chat message per press. Never splits, repeats or queues. Over 255 characters is trimmed.
+- One chat message per press. Never splits, repeats or queues. (A spoken channel adds a channel-switch step first; it sends no message.) Over 255 characters is trimmed.
 - Lines starting with `/` are blocked unless they are a chat channel (`/s /p /g /w /y /i /ra /o /r /1-5`). No `/cast`, `/use`, macros.
 - Only sends while the WoW window is the active window (title must contain "World of Warcraft" **and** the process must be a `Wow*.exe`, so a browser tab with that title is never typed into).
 - Never reads or writes game memory or files. Input is synthetic keyboard/mouse only, so **no third-party tool is guaranteed ban-proof**. Use at your own risk.

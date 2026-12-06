@@ -23,7 +23,7 @@ SayCast is an independent fan project. It is not affiliated with or endorsed by 
 ## Use it
 
 1. Run SayCast. A tray icon appears (it may hide under the **^** arrow; drag it out).
-2. First run: press the mouse side button or key you want to hold to talk. SayCast swallows that button system-wide while it runs, so WoW (and other apps) never see it.
+2. First run: press the mouse side button or key you want to hold to talk (the forward side button, X2, is a good pick: browsers use it less than the back button). SayCast swallows that button system-wide while it runs, so WoW (and other apps) never see it.
 3. In WoW: hold the button, speak, release. You get ~1 second to cancel (Esc, or press the talk button again), then it opens chat, pastes, and presses Enter.
 
 Left-click the tray icon for **Settings**:

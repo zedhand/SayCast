@@ -1205,7 +1205,8 @@ def toggle_autostart(icon=None, item=None):
 def change_ptt(icon=None, item=None):
     global capture_cb
     capture_cb = finish_capture
-    show("Press the mouse side button or key you want to use for talking  (Esc = cancel)", "#5dade2")
+    show("Press the mouse side button or key you want to use for talking\n"
+         "Suggested: the forward side button (X2)  -  Esc = cancel", "#5dade2")
     log("Waiting for you to press the new talk button...")
 
 

@@ -109,6 +109,36 @@ REPLACEMENTS = {
     "boe": "BoE", "bop": "BoP", "bwl": "BWL", "zg": "ZG", "ssc": "SSC", "icc": "ICC",
     "tonk": "tank", "tonks": "tanks",
 }
+
+
+def load_glossary() -> "re.Pattern | None":
+    """Casing map from the bold terms in docs/*.md (acronyms like LoS, BtA, PBAoE).
+    Whisper's prompt only fits ~220 tokens, so these are fixed after transcription instead.
+    shortcut: fixes casing only, not misheard words; add those to 'replacements'."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    common = {"the", "and", "for", "you", "not", "can", "has", "all", "any", "new", "old", "out", "off", "own"}
+    terms: dict = {}
+    try:
+        for name in ("wow-glossary-classic.md", "wow-acronyms-slang.md"):
+            with open(os.path.join(base, "docs", name), encoding="utf-8") as f:
+                for m in re.finditer(r"^\* \*\*([^*]+?):?\*\*", f.read(), re.M):
+                    for t in re.split(r"\s+(?:/|or)\s+", m.group(1).strip().rstrip(":")):
+                        t = t.strip()
+                        mixed = any(c.isupper() for c in t[1:]) and any(c.islower() for c in t)
+                        allcaps = t.isupper() and len(t) >= 3
+                        if re.fullmatch(r"[A-Za-z0-9' ]+", t) and (mixed or allcaps) and t.lower() not in common:
+                            terms.setdefault(t.lower(), t)
+    except OSError:
+        return None
+    if not terms:
+        return None
+    pat = "|".join(re.escape(k) for k in sorted(terms, key=len, reverse=True))
+    GLOSSARY.update(terms)
+    return re.compile(rf"\b(?:{pat})\b", re.I)
+
+
+GLOSSARY: dict = {}
+GLOSSARY_RE = load_glossary()
 # -----------------------------------------------------------------------------
 
 user32 = ctypes.windll.user32
@@ -383,6 +413,8 @@ def clean(text: str) -> "str | None":
     # Whisper can parrot its vocab hint on noise; a hint-only result isn't speech.
     if len(text) > 12 and text.lower().rstrip(".") in (VOCAB + " " + cfg["extra_vocab"]).lower():
         return None
+    if GLOSSARY_RE:
+        text = GLOSSARY_RE.sub(lambda m: GLOSSARY[m.group(0).lower()], text)
     for heard, written in {**REPLACEMENTS, **cfg["replacements"]}.items():
         text = re.sub(rf"\b{re.escape(heard)}\b", written, text, flags=re.I)
     if text.startswith("/"):
@@ -1086,6 +1118,7 @@ def selftest():
     assert str_to_ptt(ptt_to_str(keyboard.KeyCode.from_char("`"))) == keyboard.KeyCode.from_char("`")
     assert str_to_ptt("garbage") is None
     assert clean("l f m heroic dps and tank") == "LFM heroic DPS and tank"
+    assert GLOSSARY_RE and clean("pull los then bta gear") == "pull LoS then BtA gear", clean("pull los then bta gear")
     assert clean("/cast Fireball") is None
     assert clean("/s hello") == "/s hello"
     assert clean("Thank you.") is None

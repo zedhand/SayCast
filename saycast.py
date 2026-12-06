@@ -465,6 +465,9 @@ def send_to_chat(text: str) -> bool:
     old_clip = None
     try:
         old_clip = pyperclip.paste()
+        if not old_clip and user32.CountClipboardFormats() and not getattr(send_to_chat, "warned", False):
+            send_to_chat.warned = True  # an image/file on the clipboard can't be put back
+            notify("Note: SayCast uses the clipboard to paste, and only restores copied text, not images or files")
     except Exception:
         pass
     def open_chat(how):
@@ -1555,6 +1558,7 @@ def diagnostics_text() -> str:
             tail = [ln.rstrip() for ln in f.readlines()[-600:] if ln.strip() and not noise.search(ln)][-40:]
     except OSError:
         tail = ["(no log yet)"]
+    tail = [f"> ({len(ln) - 2} chars, text hidden)" if ln.startswith("> ") else ln for ln in tail]  # your spoken text stays private
     return "\n".join([f"SayCast {build_label()}", f"Windows {platform.platform()}, Python {sys.version.split()[0]}",
                       f"hooks on: {hooks_on}, paused: {paused}", f"settings: {json.dumps(cfg)}", "--- log ---", *tail])
 

@@ -1,6 +1,6 @@
 # SayCast
 
-**Talk to your WoW chat instead of typing it.** Hold a button, speak, let go. SayCast transcribes your voice locally with Whisper and sends the line to WoW chat. Nothing leaves your PC.
+**Talk to your WoW chat instead of typing it.** Hold a button, speak, let go. SayCast transcribes your voice locally with Whisper and sends the line to WoW chat. Nothing leaves your PC. The log in `%APPDATA%\SayCast\` keeps what you said; "Copy diagnostics" hides that text.
 
 ## About
 

@@ -5,3 +5,4 @@ __pycache__/
 saycast.ico
 build_info.txt
 docs/HANDOFF.md
+.serena/

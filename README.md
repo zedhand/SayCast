@@ -42,8 +42,10 @@ Left-click the tray icon for **Settings**:
 | Setting | Notes |
 |---|---|
 | Talk button | Mouse side button or any key |
-| Hold / toggle mode | Hold to talk, or press once to start and again to stop |
+| How it works | Hold to talk, or press once to start and again to stop |
+| Open chat by | Press Enter (default), click a saved spot on the chat line (set it with Ctrl+Alt+C while hovering it in WoW), or "I open chat" yourself |
 | Microphone | Picker with a live level meter |
+| Cancel window | Seconds you have to press Esc (or the talk button) before the line is typed. 0 = instant |
 | Theme | Minimal (dark/light) or one of five pixel themes |
 | Device | CPU, or NVIDIA GPU (downloads ~1 GB of CUDA libraries once into `%APPDATA%\SayCast\cuda`; falls back to CPU on failure) |
 | Speech model | `tiny.en`, `base.en`, `small.en` (default), `medium.en`, `large-v3-turbo` |
@@ -54,10 +56,12 @@ Left-click the tray icon for **Settings**:
 | Listen after release | Keeps recording this long (default 0.2 s) after you let go, so the last word isn't clipped |
 | Practice mode | Shows what *would* be typed (for example `/g  +  hello`) and types nothing, so you can try channels and whispers without being in a group or having anyone online |
 | Copy diagnostics | Copies the build, your settings and the last log lines to the clipboard, for a bug report |
+| Beeps / On-screen text | Sound and overlay feedback for listening, what was heard, and sent |
+| Pause voice | Nothing is recorded or sent while on |
 | Recent messages | What was sent lately |
 | Start with Windows | Optional |
 
-Settings save as you change them. The tray menu also has Pause and Quit.
+Settings save as you change them. The tray menu has the same shortcuts: Settings, Change talk button, Theme, Pause voice, Input hooks, Start with Windows and Quit.
 
 ## If something goes wrong
 - **Panic key: Ctrl+Alt+Shift+F12** switches off SayCast's mouse and keyboard hooks at once and releases the talk button. Turn them back on from the tray menu (**Input hooks**).
@@ -68,7 +72,7 @@ Settings save as you change them. The tray menu also has Pause and Quit.
 ## Safety rules (on purpose)
 
 - One chat message per press. Never splits, repeats or queues. (A spoken channel adds a channel-switch step first; it sends no message.) Over 255 characters is trimmed.
-- Lines starting with `/` are blocked unless they are a chat channel (`/s /p /g /w /y /i /ra /o /r /1-5`). No `/cast`, `/use`, macros.
+- Lines starting with `/` are blocked unless they are a chat channel (`/s /p /g /w /y /i /ra /o /r /1-5`) or an emote (`/e /me`). No `/cast`, `/use`, macros. The text typed after a channel switch can never start with `/` either, and `|` (WoW colour and link codes) is stripped.
 - Only sends while the WoW window is the active window (title must contain "World of Warcraft" **and** the process must be a `Wow*.exe`, so a browser tab with that title is never typed into).
 - Never reads or writes game memory or files. Input is synthetic keyboard/mouse only, so **no third-party tool is guaranteed ban-proof**. Use at your own risk.
 
@@ -89,13 +93,24 @@ Needs Python 3.10+ on PATH. From the project folder:
 build.bat
 ```
 
-This installs the dependencies, builds the icon, and writes `dist\SayCast.exe`. Self-checks (no tray, hooks or microphone): `python saycast.py --selftest` for the logic, `--modelcheck` to load the speech model and transcribe a second of silence. Both also work on `SayCast.exe`.
+This installs the pinned dependencies from `requirements.txt`, builds the icon, records the git commit in the build, and writes `dist\SayCast.exe`.
+
+Self-checks (none start the tray, hooks or microphone), also available on `SayCast.exe`:
+- `python saycast.py --selftest` checks the logic.
+- `python saycast.py --modelcheck` loads the speech model and transcribes a second of silence.
+- `python saycast.py --version` prints the version and git commit, for example `SayCast 1.0.6 (335a74d)`.
+- `python tests/test_safety.py` runs the safety tests: no voice command can reach the game, and no key or button is ever left stuck down.
+
+## Releasing
+
+Bump `VERSION` in `saycast.py`, commit and push, then push a tag with the same number (`git tag v1.0.7 && git push origin v1.0.7`). CI refuses a tag that doesn't match `VERSION`, builds `SayCast.exe`, runs the self-checks on the built exe, and publishes it with a `.sha256` checksum.
 
 ## Files
 
-- `saycast.py` the app. `brand.py` logo and themes. `make_icon.py` icon builder. `build.bat` builds the exe.
+- `saycast.py` the app. `brand.py` logo and themes. `make_icon.py` icon builder. `make_build_info.py` records the git commit in the build. `build.bat` builds the exe. `requirements.txt` pinned dependencies.
+- `tests\test_safety.py` the safety tests. `.github\workflows\ci.yml` runs them on every push and builds the release on a tag.
 - `assets\` Press Start 2P pixel font (SIL Open Font License, included).
-- `docs\` WoW glossary and slang lists, plus development notes.
+- `docs\` WoW glossary and slang lists. The app reads them to fix the capitalisation of terms like LoS and BtA.
 - Settings, log and calibration live in `%APPDATA%\SayCast\`.
 
 ## License

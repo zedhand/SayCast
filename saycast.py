@@ -1,0 +1,1124 @@
+"""
+SayCast - push-to-talk voice-to-chat for WoW (Windows), runs from the system tray.
+
+Hold the talk button, speak, release. Speech is transcribed locally with
+faster-whisper; after a short cancel window the app opens chat, pastes the text
+and presses Enter.
+
+Safety rules built in (on purpose):
+  - Exactly one chat message per press. Never splits, repeats, or queues.
+  - Lines starting with "/" are blocked unless they are a plain chat channel
+    (/s /p /g /w ...), so voice can't trigger /cast, /use, macros, etc.
+  - Only sends while the World of Warcraft window is in the foreground.
+  - Never touches the game's memory or files.
+
+Run from source:  python saycast.py     (build the .exe with build.bat)
+Settings live in %APPDATA%\\SayCast\\settings.json (tray menu -> Open settings file).
+"""
+
+import ctypes
+import ctypes.wintypes as wt
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+import tkinter as tk
+import winreg
+import winsound
+from collections import deque
+from tkinter import ttk
+
+APPDIR = os.path.join(os.environ.get("APPDATA", "."), "SayCast")
+_old = os.path.join(os.path.dirname(APPDIR), "talk2txt")  # pre-rebrand folder: keep settings + GPU libs
+if os.path.isdir(_old) and not os.path.exists(APPDIR):
+    os.rename(_old, APPDIR)
+os.makedirs(APPDIR, exist_ok=True)
+CFG_FILE = os.path.join(APPDIR, "settings.json")
+CLICK_FILE = os.path.join(APPDIR, "click_point.json")
+LOG_FILE = os.path.join(APPDIR, "SayCast.log")
+os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+if sys.stdout is None:  # windowed .exe has no console; libraries still print
+    sys.stdout = sys.stderr = open(LOG_FILE, "a", buffering=1, encoding="utf-8")
+
+import numpy as np
+import pyperclip
+import pystray
+import sounddevice as sd
+from PIL import ImageTk
+from pynput import keyboard, mouse
+
+from brand import DEFAULT_THEME, THEMES, logo
+
+# ---------------------------------------------------------------- config ----
+DEFAULTS = {
+    "ptt": None,                 # set on first run; e.g. "mouse:x1", "key:f13", "char:`"
+    "model": "small.en",         # tiny.en / base.en / small.en / medium.en / large-v3-turbo
+    "device": "cpu",             # "cpu" or "cuda" (NVIDIA GPU; libraries download on first use)
+    "cancel_window": 1.0,        # seconds to press Esc and cancel before sending; 0 = instant
+    "chat_focus": "enter",       # "enter" (press Enter to open chat) | "click" (saved spot, Ctrl+Alt+C to set) | "none"
+    "theme": DEFAULT_THEME,      # minimal | minimal-light | parchment | arcane | fel | frost | ember
+    "beeps": True,
+    "overlay": True,            # on-screen text for listening / what was heard / sent (no sound needed)
+    "mode": "hold",              # "hold" = hold to talk | "toggle" = press once to start, again to stop
+    "mic": "",                   # input device name; empty = Windows default
+    "max_record": 30,            # safety: auto-stop a recording after this many seconds
+    "min_hold": 0.35,            # ignore accidental taps (seconds)
+    "window_title": "World of Warcraft",
+    "extra_vocab": "",           # your own words/names, e.g. your guild and character names
+    "replacements": {},          # extra {"heard": "written"} fixes
+}
+MAX_CHARS = 255                  # WoW chat limit; longer text is trimmed, never split
+CALIBRATE_KEY = "c"              # used with Ctrl+Alt
+SAMPLE_RATE = 16000
+
+ALLOWED_SLASH = {"/s", "/say", "/p", "/party", "/g", "/guild", "/w", "/whisper",
+                 "/r", "/reply", "/y", "/yell", "/i", "/instance", "/ra", "/raid",
+                 "/o", "/officer", "/1", "/2", "/3", "/4", "/5"}
+
+# Whisper sometimes "hears" these in silence or noise; drop them.
+HALLUCINATIONS = {"thank you.", "thanks for watching!", "thank you for watching.",
+                  "you", ".", "bye.", "thank you so much."}
+
+# Hint for Whisper so game terms come out right (it only keeps the last ~220 tokens).
+VOCAB = (
+    "World of Warcraft group chat: LFM, LFG, LF2M, tank, healer, DPS, heals, CC, AoE, aggro, "
+    "threat, taunt, kite, pull, wipe, inc, buff, debuff, mana, OOM, cooldown, CD, DoT, HoT, "
+    "proc, crit, rez, battle rez, ress, summon, portal, port, ninja, need, greed, roll, "
+    "GDKP, soft res, loot, BoE, BoP, ready check, pull timer, brb, afk, gg, wp, ty, np, "
+    "Warrior, Paladin, Hunter, Rogue, Priest, Shaman, Mage, Warlock, Druid, Death Knight, "
+    "Monk, Demon Hunter, Evoker, Fury, Arms, Protection, Holy, Retribution, Shadow, Discipline, "
+    "Restoration, Balance, Feral, Guardian, Enhancement, Elemental, Frost, Fire, Arcane, "
+    "Affliction, Demonology, Destruction, Beast Mastery, Marksmanship, Survival, Assassination, "
+    "Outlaw, Subtlety, Stormwind, Orgrimmar, Ironforge, Thunder Bluff, Darnassus, Undercity, "
+    "Shattrath, Dalaran, Valdrakken, Silvermoon, Auction House, Deadmines, Wailing Caverns, "
+    "Shadowfang Keep, Scarlet Monastery, Stratholme, Scholomance, Blackrock Depths, Dire Maul, "
+    "Molten Core, Onyxia, Blackwing Lair, Zul'Gurub, Naxxramas, Karazhan, Gruul, Serpentshrine, "
+    "Black Temple, Sunwell, Ulduar, Icecrown Citadel, heroic, mythic, raid, dungeon, guild, "
+    "whisper, invite, Warsong Gulch, Arathi Basin, Alterac Valley, PvP, PvE, GM."
+)
+
+# Fix capitalisation / spelling of things Whisper tends to write phonetically.
+REPLACEMENTS = {
+    "l f m": "LFM", "lfm": "LFM", "l f g": "LFG", "lfg": "LFG", "dps": "DPS", "d p s": "DPS",
+    "aoe": "AoE", "a o e": "AoE", "cc": "CC", "cd": "CD", "cds": "CDs", "dot": "DoT", "dots": "DoTs",
+    "hot": "HoT", "hots": "HoTs", "pvp": "PvP", "pve": "PvE", "gdkp": "GDKP", "oom": "OOM",
+    "afk": "AFK", "brb": "BRB", "gg": "GG", "wp": "WP", "gm": "GM", "wow": "WoW",
+    "boe": "BoE", "bop": "BoP", "bwl": "BWL", "zg": "ZG", "ssc": "SSC", "icc": "ICC",
+    "tonk": "tank", "tonks": "tanks",
+}
+# -----------------------------------------------------------------------------
+
+user32 = ctypes.windll.user32
+cfg = dict(DEFAULTS)
+kb = keyboard.Controller()
+ms = mouse.Controller()
+held_mods: set = set()
+click_point = None  # (x_fraction, y_fraction) of WoW's client area
+audio_chunks: list = []
+recording = False
+press_time = 0.0
+cancel_flag = threading.Event()
+cancel_armed = threading.Event()
+model_ready = threading.Event()
+jobs: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=1)
+model = None
+ptt = None
+capture_cb = None  # when set, the next press is used to pick the talk button
+tray: "pystray.Icon | None" = None
+stream = None
+paused = False
+level = 0.0                      # latest mic peak 0..1, for the settings window meter
+history: deque = deque(maxlen=30)  # (time, status, text)
+ui_q: "queue.Queue" = queue.Queue()  # callables to run on the Tk thread
+rec_timer = None
+overlay = None
+gui_root = None
+settings_win = None
+
+
+def log(msg: str):
+    print(msg, flush=True)
+
+
+# --------------------------------------------------------------- settings ----
+def load_cfg():
+    global ptt, click_point
+    try:
+        with open(CFG_FILE, encoding="utf-8") as f:
+            cfg.update({k: v for k, v in json.load(f).items() if k in DEFAULTS})  # drops obsolete keys
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log(f"[settings] couldn't read {CFG_FILE}: {e}")
+    ptt = str_to_ptt(cfg["ptt"])
+    try:
+        with open(CLICK_FILE) as f:
+            click_point = tuple(json.load(f))
+    except Exception:
+        pass
+
+
+def save_cfg():
+    with open(CFG_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def ptt_to_str(x) -> str:
+    if isinstance(x, mouse.Button):
+        return "mouse:" + x.name
+    if isinstance(x, keyboard.Key):
+        return "key:" + x.name
+    if getattr(x, "char", None):
+        return "char:" + x.char
+    return f"vk:{x.vk}"
+
+
+def str_to_ptt(s):
+    if not s:
+        return None
+    kind, _, val = s.partition(":")
+    try:
+        if kind == "mouse":
+            return mouse.Button[val]
+        if kind == "key":
+            return keyboard.Key[val]
+        if kind == "char":
+            return keyboard.KeyCode.from_char(val)
+        if kind == "vk":
+            return keyboard.KeyCode.from_vk(int(val))
+    except (KeyError, ValueError):
+        pass
+    log(f"[settings] unknown talk button '{s}', pick a new one from the tray menu")
+    return None
+
+
+# ------------------------------------------------------------ feedback ------
+def beep(freq: int, ms_: int = 70):
+    if cfg["beeps"]:
+        threading.Thread(target=winsound.Beep, args=(freq, ms_), daemon=True).start()
+
+
+def notify(msg: str):
+    log(msg)
+    try:
+        if tray:
+            tray.notify(msg, "SayCast")
+    except Exception:
+        pass
+
+
+def set_status(state: str, tip: str):
+    colors = {"idle": "#2ecc71", "rec": "#e74c3c", "busy": "#f39c12", "load": "#3498db"}
+    if tray:
+        tray.icon = logo(colors[state], 4)
+        tray.title = "SayCast - " + tip
+
+
+# ----------------------------------------------------------------- WoW ------
+def wow_is_foreground() -> bool:
+    hwnd = user32.GetForegroundWindow()
+    length = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return cfg["window_title"].lower() in buf.value.lower()
+
+
+def wow_client_rect():
+    """Screen-space (left, top, width, height) of the foreground window's client area."""
+    hwnd = user32.GetForegroundWindow()
+    rect = wt.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(rect))
+    origin = wt.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(origin))
+    return origin.x, origin.y, rect.right, rect.bottom
+
+
+def calibrate_click():
+    """Save the mouse position as a fraction of WoW's window so it survives moving/resizing."""
+    global click_point
+    if not wow_is_foreground():
+        notify("Focus WoW first, then hover the chat line and press Ctrl+Alt+C")
+        return
+    left, top, w, h = wow_client_rect()
+    x, y = ms.position
+    if w <= 0 or h <= 0 or not (left <= x < left + w and top <= y < top + h):
+        notify("Mouse isn't over the WoW window")
+        return
+    click_point = ((x - left) / w, (y - top) / h)
+    with open(CLICK_FILE, "w") as f:
+        json.dump(click_point, f)
+    notify(f"Chat line saved ({click_point[0]:.3f}, {click_point[1]:.3f})")
+
+
+def click_chat_line():
+    left, top, w, h = wow_client_rect()
+    target = (int(left + click_point[0] * w), int(top + click_point[1] * h))
+    old = ms.position
+    ms.position = target
+    time.sleep(0.03)
+    ms.click(mouse.Button.left)
+    time.sleep(0.05)
+    ms.position = old
+
+
+def tap(key):
+    kb.press(key)
+    kb.release(key)
+
+
+def send_to_chat(text: str):
+    focus = cfg["chat_focus"]
+    if focus == "click" and not click_point:
+        notify("Click mode is on but not set up: hover the chat line, press Ctrl+Alt+C")
+        beep(330, 150)
+        return
+    old_clip = None
+    try:
+        old_clip = pyperclip.paste()
+    except Exception:
+        pass
+    pyperclip.copy(text)
+    time.sleep(0.03)
+    if focus == "enter":
+        tap(keyboard.Key.enter)
+        time.sleep(0.08)
+    elif focus == "click":
+        click_chat_line()
+        time.sleep(0.08)
+    with kb.pressed(keyboard.Key.ctrl):
+        tap("v")
+    time.sleep(0.08)
+    tap(keyboard.Key.enter)
+    time.sleep(0.1)
+    if old_clip is not None:
+        pyperclip.copy(old_clip)
+
+
+# ------------------------------------------------------------ recording -----
+def audio_callback(indata, frames, t, status):
+    global level
+    level = float(np.abs(indata).max())
+    if recording:
+        audio_chunks.append(indata[:, 0].copy())
+
+
+def start_recording():
+    global recording, press_time, rec_timer
+    if recording:
+        return  # key auto-repeat while held
+    if paused:
+        show("Voice is paused", "#aaaaaa", 1200)
+        beep(330, 150)
+        return
+    if not model_ready.is_set():
+        show("Still loading the speech model...", "#5dade2", 1500)
+        beep(330, 150)
+        return
+    audio_chunks.clear()
+    press_time = time.time()
+    recording = True
+    cancel_flag.set()  # a new press also cancels anything still waiting to send
+    rec_timer = threading.Timer(cfg["max_record"], stop_recording)
+    rec_timer.daemon = True
+    rec_timer.start()
+    set_status("rec", "listening")
+    show("Listening...", "#ff6b6b")
+    beep(880, 50)
+
+
+def stop_recording():
+    global recording
+    if rec_timer:
+        rec_timer.cancel()
+    if not recording:
+        return
+    recording = False
+    if time.time() - press_time < cfg["min_hold"] or not audio_chunks:
+        set_status("idle", "ready")
+        show(None)
+        return
+    audio = np.concatenate(audio_chunks)
+    if cfg["beeps"]:
+        audio = audio[int(0.12 * SAMPLE_RATE):]  # don't transcribe our own start beep
+    try:
+        jobs.put_nowait(audio)
+        set_status("busy", "transcribing")
+        show("Transcribing...", "#f5b041")
+    except queue.Full:
+        log("[skip] still processing the previous message")
+
+
+ptt_held = False  # key auto-repeat sends many "down"s; only the first counts (matters for toggle mode)
+
+
+def ptt_down():
+    global ptt_held
+    if ptt_held:
+        return
+    ptt_held = True
+    if cfg["mode"] == "toggle":
+        stop_recording() if recording else start_recording()
+    else:
+        start_recording()
+
+
+def ptt_up():
+    global ptt_held
+    ptt_held = False
+    if cfg["mode"] != "toggle":
+        stop_recording()
+
+
+def note(status: str, text: str):
+    history.append((time.strftime("%H:%M:%S"), status, text))
+
+
+def clean(text: str) -> "str | None":
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or text.lower() in HALLUCINATIONS:
+        return None
+    # Whisper can parrot its vocab hint on noise; a hint-only result isn't speech.
+    if len(text) > 12 and text.lower().rstrip(".") in (VOCAB + " " + cfg["extra_vocab"]).lower():
+        return None
+    for heard, written in {**REPLACEMENTS, **cfg["replacements"]}.items():
+        text = re.sub(rf"\b{re.escape(heard)}\b", written, text, flags=re.I)
+    if text.startswith("/"):
+        cmd = text.split(" ", 1)[0].lower()
+        if cmd not in ALLOWED_SLASH:
+            log(f"[blocked] slash command not allowed: {cmd}")
+            return None
+    if len(text) > MAX_CHARS:
+        log(f"[trim] {len(text)} chars -> {MAX_CHARS}")
+        text = text[:MAX_CHARS].rstrip()
+    return text
+
+
+def worker():
+    while True:
+        audio = jobs.get()
+        try:
+            prompt = (VOCAB + " " + cfg["extra_vocab"]).strip()
+            segments, _ = model.transcribe(audio, language="en", vad_filter=True, beam_size=1,
+                                           condition_on_previous_text=False, initial_prompt=prompt)
+            text = clean(" ".join(s.text for s in segments))
+            if not text:
+                log("[nothing heard]")
+                show("Didn't catch that", "#aaaaaa", 1500)
+                beep(330, 100)
+                continue
+            log(f"> {text}")
+
+            cancel_flag.clear()
+            if cfg["cancel_window"] > 0:
+                show(f"{text}\n(sending - press Esc or the talk button to cancel)", "#f5b041",
+                     int(cfg["cancel_window"] * 1000) + 300)
+                cancel_armed.set()  # while armed, Esc is swallowed so WoW never sees it
+                try:
+                    cancelled = cancel_flag.wait(cfg["cancel_window"])
+                finally:
+                    cancel_armed.clear()
+                if cancelled:
+                    log("[cancelled]")
+                    note("cancelled", text)
+                    show("Cancelled", "#ff6b6b", 1200)
+                    beep(330, 100)
+                    continue
+            if not wow_is_foreground():
+                log("[not sent] WoW isn't the active window")
+                note("not sent (WoW not active)", text)
+                show("Not sent: WoW isn't the active window", "#ff6b6b", 2000)
+                beep(330, 150)
+                continue
+            send_to_chat(text)
+            note("sent", text)
+            show(f"Sent: {text}", "#58d68d", 1500)
+            beep(1320, 50)
+        except Exception as e:
+            log(f"[error] {e}")
+            beep(220, 200)
+        finally:
+            jobs.task_done()
+            set_status("idle", "ready")
+
+
+CUDA_DIR = os.path.join(APPDIR, "cuda")
+CUDA_PACKAGES = ["nvidia-cuda-runtime-cu12", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
+
+
+def cuda_dll_dirs() -> list:
+    out = []
+    for root, _, files in os.walk(CUDA_DIR):
+        if any(f.lower().endswith(".dll") for f in files):
+            out.append(root)
+    return out
+
+
+def add_cuda_to_path():
+    for d in cuda_dll_dirs():
+        os.add_dll_directory(d)
+        if d not in os.environ["PATH"]:
+            os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
+
+
+def cuda_ready() -> bool:
+    names = {f.lower() for d in cuda_dll_dirs() for f in os.listdir(d)}
+    return {"cublas64_12.dll", "cudart64_12.dll"} <= names and any(n.startswith("cudnn") for n in names)
+
+
+def download_cuda_libs():
+    """One-time download of NVIDIA's CUDA 12 runtime DLLs (about 1 GB) from PyPI into %APPDATA%."""
+    import tempfile
+    import urllib.request
+    import zipfile
+    for pkg in CUDA_PACKAGES:
+        with urllib.request.urlopen(f"https://pypi.org/pypi/{pkg}/json", timeout=30) as r:
+            releases = json.load(r)["releases"]
+        # newest release that actually has a Windows wheel (cublas's latest is Linux-only)
+        wheel = next(u for v in sorted((v for v in releases if re.fullmatch(r"[\d.]+", v)),
+                                       key=lambda v: [int(x) for x in v.split(".")], reverse=True)
+                     for u in releases[v] if u["filename"].endswith("win_amd64.whl"))
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".whl") as tmp:
+            got, last = 0, -1
+            req = urllib.request.urlopen(wheel["url"], timeout=60)
+            while chunk := req.read(1 << 20):
+                tmp.write(chunk)
+                got += len(chunk)
+                pct = got * 100 // max(1, wheel["size"])
+                if pct // 5 != last:
+                    last = pct // 5
+                    show(f"Downloading GPU libraries ({pkg.split('-')[1]}): {pct}%", "#5dade2")
+        with zipfile.ZipFile(tmp.name) as z:
+            for m in z.namelist():
+                if m.lower().endswith(".dll") and "/bin/" in m:
+                    z.extract(m, CUDA_DIR)
+        os.remove(tmp.name)
+
+
+def fetch_model(name: str) -> str:
+    """Download the model (or reuse the cached copy) showing a percentage on the overlay."""
+    import huggingface_hub
+    from faster_whisper.utils import _MODELS
+    from tqdm.auto import tqdm
+    last = [-1]
+
+    class Progress(tqdm):
+        def update(self, n=1):
+            r = super().update(n)
+            if self.total and self.total > 5_000_000:  # the big model file, not the small ones
+                pct = int(self.n * 100 // self.total)
+                if pct != last[0]:
+                    last[0] = pct
+                    set_status("load", f"downloading speech model {pct}%")
+                    show(f"Downloading speech model: {pct}%", "#5dade2")
+            return r
+
+    return huggingface_hub.snapshot_download(
+        _MODELS.get(name, name), tqdm_class=Progress,
+        allow_patterns=["config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.*"])
+
+
+def reload_model():
+    """(Re)load the speech model on a background thread. GPU falls back to CPU on any failure."""
+    def run():
+        global model
+        model_ready.clear()
+        try:
+            set_status("load", "loading speech model (first run downloads ~500 MB)")
+            show("Loading speech model...", "#5dade2")
+            device = cfg["device"]
+            if device == "cuda":
+                if not cuda_ready():
+                    download_cuda_libs()
+                add_cuda_to_path()
+            from faster_whisper import WhisperModel
+            path = fetch_model(cfg["model"])
+            show("Loading speech model...", "#5dade2")
+            try:
+                model = WhisperModel(path, device=device,
+                                     compute_type="float16" if device == "cuda" else "int8")
+            except Exception as e:
+                if device != "cuda":
+                    raise
+                log(f"[gpu] failed, falling back to CPU: {e}")
+                notify(f"GPU unavailable ({e}). Using CPU instead.")
+                setcfg("device", "cpu")
+                model = WhisperModel(path, device="cpu", compute_type="int8")
+            model_ready.set()
+            set_status("idle", "ready")
+            show(f"Ready ({cfg['device'].upper()}, {cfg['model']})", "#58d68d", 2000)
+            beep(660, 80)
+            beep(990, 120)
+            if ptt:
+                log(f"Ready. Hold {cfg['ptt']} to talk.")
+        except Exception as e:
+            log(f"[error] model failed to load: {e}")
+            notify(f"Model failed to load: {e}")
+    threading.Thread(target=run, daemon=True).start()
+
+
+# ------------------------------------------------------------- listeners ----
+def finish_capture(x):
+    global ptt, capture_cb
+    capture_cb = None
+    if x is None:
+        show("Cancelled, talk button unchanged", "#aaaaaa", 1500)
+        return
+    ptt = x
+    cfg["ptt"] = ptt_to_str(x)
+    save_cfg()
+    show(f"Talk button set to {cfg['ptt']}", "#58d68d", 2500)
+    notify(f"Talk button set to {cfg['ptt']}. Unbind it in WoW if WoW uses it.")
+
+
+def on_click(x, y, button, pressed):
+    if capture_cb:
+        if pressed and button not in (mouse.Button.left, mouse.Button.right):
+            capture_cb(button)
+        return
+    # the talk button itself is handled (and swallowed) in mouse_filter below
+
+
+mouse_listener = kb_listener = None
+esc_swallowed = False
+
+
+def mouse_filter(msg, data):
+    """Runs inside the OS hook: take the talk button for ourselves so WoW never sees it."""
+    if capture_cb:
+        return True
+    down = None
+    if ptt in (mouse.Button.x1, mouse.Button.x2) and msg in (0x20B, 0x20C):  # WM_XBUTTONDOWN/UP
+        if (data.mouseData >> 16) & 0xFFFF == (1 if ptt == mouse.Button.x1 else 2):
+            down = msg == 0x20B
+    elif ptt == mouse.Button.middle and msg in (0x207, 0x208):  # WM_MBUTTONDOWN/UP
+        down = msg == 0x207
+    if down is not None:
+        ptt_down() if down else ptt_up()
+        mouse_listener.suppress_event()
+    return True
+
+
+def key_filter(msg, data):
+    """Swallow the talk key, and Esc while the cancel window is open, so WoW never sees them."""
+    global esc_swallowed
+    if capture_cb or msg not in (0x100, 0x101, 0x104, 0x105):  # key down/up (+ sys variants)
+        return True
+    down = msg in (0x100, 0x104)
+    if data.vkCode == 0x1B:
+        if down and cancel_armed.is_set():
+            esc_swallowed = True
+            cancel_flag.set()
+            kb_listener.suppress_event()
+        if not down and esc_swallowed:
+            esc_swallowed = False
+            kb_listener.suppress_event()
+        return True
+    vk = getattr(ptt, "vk", None) or getattr(getattr(ptt, "value", None), "vk", None)
+    if vk is not None and data.vkCode == vk:
+        ptt_down() if down else ptt_up()
+        kb_listener.suppress_event()
+    return True
+
+
+CTRL_KEYS = {keyboard.Key.ctrl, keyboard.Key.ctrl_l, keyboard.Key.ctrl_r}
+ALT_KEYS = {keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r, keyboard.Key.alt_gr}
+
+
+def is_calibrate_key(key) -> bool:
+    if not (held_mods & CTRL_KEYS and held_mods & ALT_KEYS):
+        return False
+    vk = getattr(key, "vk", None)
+    return vk == ord(CALIBRATE_KEY.upper()) or getattr(key, "char", None) == CALIBRATE_KEY
+
+
+def on_key_press(key):
+    if key in CTRL_KEYS or key in ALT_KEYS:
+        held_mods.add(key)
+    if capture_cb:
+        capture_cb(None if key == keyboard.Key.esc else key)
+        return
+    if is_calibrate_key(key):
+        calibrate_click()
+
+
+def on_key_release(key):
+    held_mods.discard(key)
+
+
+# ------------------------------------------------------------------- GUI ----
+def theme() -> dict:
+    return THEMES.get(cfg["theme"], THEMES[DEFAULT_THEME])
+
+
+def load_pixel_font():
+    """Register the bundled Press Start 2P font (SIL OFL) for this process only."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(base, "assets", "PressStart2P-Regular.ttf")
+    if os.path.exists(path):
+        ctypes.windll.gdi32.AddFontResourceExW(path, 0x10, 0)  # FR_PRIVATE
+
+
+def style_titlebar(w, T):
+    """Colour the native title bar/border to match the theme (Windows 10 20H1+ dark mode, Windows 11 colours)."""
+    def colorref(hexcol):
+        r, g, b = (int(hexcol[i:i + 2], 16) for i in (1, 3, 5))
+        return r | g << 8 | b << 16
+    try:
+        w.update_idletasks()
+        hwnd = user32.GetParent(w.winfo_id()) or w.winfo_id()
+        dwm = ctypes.windll.dwmapi
+        r, g, b = (int(T["bg"][i:i + 2], 16) for i in (1, 3, 5))
+        dark = ctypes.c_int(1 if (r * 299 + g * 587 + b * 114) / 1000 < 128 else 0)
+        dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), 4)  # dark caption buttons
+        for attr, col in ((35, T["panel"] if T["pixel"] else T["bg"]),  # caption
+                          (36, T["accent"] if T["pixel"] else T["fg"]),  # caption text
+                          (34, T["accent"] if T["pixel"] else T["edge"])):  # window border
+            c = ctypes.c_int(colorref(col))
+            dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(c), 4)
+    except Exception as e:
+        log(f"[theme] title bar styling unavailable: {e}")
+
+
+def apply_style(root, T):
+    s = ttk.Style(root)
+    s.theme_use("clam")
+    font = (T["font"], T["size"])
+    b = T["border"]
+    field_fg = T.get("field_fg", T["fg"])
+    s.configure(".", background=T["bg"], foreground=T["fg"], font=font, bordercolor=T["edge"],
+                lightcolor=T["bg"], darkcolor=T["bg"], troughcolor=T["field"], focuscolor=T["bg"])
+    s.configure("TButton", background=T["panel"], foreground=T["fg"], borderwidth=b, relief="solid",
+                padding=(10, 5), bordercolor=T["edge"], lightcolor=T["panel"], darkcolor=T["panel"])
+    s.map("TButton", background=[("active", T["accent"])], foreground=[("active", T["on_accent"])],
+          bordercolor=[("active", T["accent"])])
+    s.configure("TCombobox", fieldbackground=T["field"], background=T["panel"], foreground=field_fg,
+                arrowcolor=T["accent"], bordercolor=T["edge"], lightcolor=T["field"], darkcolor=T["field"],
+                selectbackground=T["field"], selectforeground=field_fg, borderwidth=b)
+    s.map("TCombobox", fieldbackground=[("readonly", T["field"])], foreground=[("readonly", field_fg)],
+          selectbackground=[("readonly", T["field"])], selectforeground=[("readonly", field_fg)],
+          bordercolor=[("focus", T["accent"])])
+    s.configure("TSpinbox", fieldbackground=T["field"], foreground=field_fg, arrowcolor=T["accent"],
+                bordercolor=T["edge"], background=T["panel"], borderwidth=b)
+    s.configure("TCheckbutton", background=T["bg"], foreground=T["fg"], indicatorbackground=T["field"],
+                indicatorforeground=T["on_accent"], bordercolor=T["edge"], indicatormargin=4)
+    s.map("TCheckbutton", indicatorbackground=[("selected", T["accent"])],
+          background=[("active", T["bg"])], foreground=[("active", T["accent"])])
+    s.configure("Horizontal.TProgressbar", troughcolor=T["field"], background=T["accent"],
+                bordercolor=T["edge"], lightcolor=T["accent"], darkcolor=T["accent"])
+    s.configure("Title.TLabel", font=(T["font"], int(T["size"] * (2 if T["pixel"] else 1.8)), "bold"),
+                foreground=T["accent"])
+    root.option_add("*TCombobox.font", font)
+    root.option_add("*TSpinbox.font", font)
+    s.configure("Dim.TLabel", foreground=T["dim"])
+    root.option_add("*TCombobox*Listbox.background", T["field"])
+    root.option_add("*TCombobox*Listbox.foreground", field_fg)
+    root.option_add("*TCombobox*Listbox.selectBackground", T["accent"])
+    root.option_add("*TCombobox*Listbox.selectForeground", T["on_accent"])
+    root.option_add("*TCombobox*Listbox.font", font)
+
+
+class Overlay:
+    """Small click-through, never-focused text box so you can see status without sound."""
+
+    def __init__(self, root):
+        self.w = tk.Toplevel(root)
+        self.w.overrideredirect(True)
+        self.w.attributes("-topmost", True, "-alpha", 0.92)
+        self.frame = tk.Frame(self.w)
+        self.frame.pack()
+        self.lbl = tk.Label(self.frame, text="", padx=18, pady=8, wraplength=900, justify="center")
+        self.lbl.pack(padx=2, pady=2)
+        self.restyle()
+        self.job = None
+        self.w.update_idletasks()
+        hwnd = user32.GetParent(self.w.winfo_id()) or self.w.winfo_id()
+        # NOACTIVATE | TOOLWINDOW | TRANSPARENT(click-through): must never steal focus from WoW
+        user32.SetWindowLongW(hwnd, -20, user32.GetWindowLongW(hwnd, -20) | 0x08000000 | 0x80 | 0x20)
+        self.w.withdraw()
+
+    def restyle(self):
+        T = theme()
+        px = T["border"] if T["pixel"] else 1
+        self.frame.config(bg=T["accent"])
+        self.lbl.config(bg=T["panel"] if T["pixel"] else "#1b1b24", fg=T["fg"],
+                        font=(T["font"], T["size"] - (4 if T["pixel"] else -6), "bold" if not T["pixel"] else "normal"))
+        self.lbl.pack_configure(padx=px, pady=px)
+
+    def show(self, text, color, ms):
+        if self.job:
+            self.w.after_cancel(self.job)
+            self.job = None
+        if text is None:
+            self.w.withdraw()
+            return
+        self.lbl.config(text=text, fg=color)
+        self.w.update_idletasks()
+        x = (self.w.winfo_screenwidth() - self.w.winfo_reqwidth()) // 2
+        self.w.geometry(f"+{x}+60")
+        self.w.deiconify()
+        if ms:
+            self.job = self.w.after(ms, self.w.withdraw)
+
+
+def show(text, color="#ffffff", ms=0):
+    """Thread-safe overlay message; show(None) hides it."""
+    if cfg["overlay"] or text is None:
+        ui_q.put(lambda: overlay and overlay.show(text, color, ms))
+
+
+def setcfg(key, value):
+    cfg[key] = value
+    save_cfg()
+
+
+def input_devices() -> list:
+    try:
+        devs = sd.query_devices()
+        idx = sd.query_hostapis(sd.default.hostapi)["devices"]
+        return [devs[i]["name"] for i in idx if devs[i]["max_input_channels"] > 0]
+    except Exception:
+        return []
+
+
+def open_stream():
+    global stream
+    if stream:
+        try:
+            stream.close()
+        except Exception:
+            pass
+        stream = None
+    dev = None
+    if cfg["mic"]:
+        for i, d in enumerate(sd.query_devices()):
+            if d["name"] == cfg["mic"] and d["max_input_channels"] > 0:
+                dev = i
+                break
+    stream = sd.InputStream(device=dev, samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                            callback=audio_callback)
+    stream.start()
+
+
+FOCUS_LABELS = {"enter": "Press Enter to open chat (recommended)",
+                "click": "Click my saved chat line (Ctrl+Alt+C to set it)",
+                "none": "I open chat myself"}
+MODE_LABELS = {"hold": "Hold the button while talking", "toggle": "Press once to start, again to stop"}
+MODELS = ["tiny.en", "base.en", "small.en", "medium.en", "large-v3-turbo"]
+
+
+def open_settings_window():
+    global settings_win
+    root = gui_root
+    if settings_win is not None and settings_win.winfo_exists():
+        settings_win.deiconify()
+        settings_win.lift()
+        settings_win.focus_force()
+        return
+    T = theme()
+    apply_style(root, T)
+    w = settings_win = tk.Toplevel(root)
+    w.title("SayCast")
+    w.resizable(False, False)
+    w.configure(bg=T["bg"])
+    style_titlebar(w, T)
+    try:
+        w._icon = ImageTk.PhotoImage(logo(None, 4))
+        w.iconphoto(True, w._icon)
+    except Exception:
+        pass
+    head = ttk.Frame(w, padding=(14, 12, 14, 0))
+    head.pack(fill="x")
+    w._logo = ImageTk.PhotoImage(logo(None, 3))
+    ttk.Label(head, image=w._logo).pack(side="left", padx=(0, 12))
+    ttk.Label(head, text="SAYCAST" if T["pixel"] else "SayCast", style="Title.TLabel").pack(side="left")
+    tk.Frame(w, height=T["border"], bg=T["accent"]).pack(fill="x", padx=14, pady=(10, 0))
+    f = ttk.Frame(w, padding=14)
+    f.pack()
+    r = [0]
+    field_kw = dict(bg=T["field"], fg=T.get("field_fg", T["fg"]), relief="flat", font=(T["font"], T["size"]),
+                    highlightthickness=T["border"], highlightbackground=T["edge"],
+                    highlightcolor=T["accent"], selectbackground=T["accent"],
+                    selectforeground=T["on_accent"])
+
+    def row(label, widget, **kw):
+        ttk.Label(f, text=label).grid(row=r[0], column=0, sticky="nw", pady=4, padx=(0, 12))
+        widget.grid(row=r[0], column=1, sticky="ew", pady=4, **kw)
+        r[0] += 1
+
+    def combo(key, labels, width=44):
+        inv = {v: k for k, v in labels.items()}
+        c = ttk.Combobox(f, state="readonly", width=width, values=list(labels.values()))
+        c.set(labels.get(cfg[key], cfg[key]))
+        c.bind("<<ComboboxSelected>>", lambda e: setcfg(key, inv[c.get()]))
+        return c
+
+    def check(text, value, command):
+        v = tk.BooleanVar(value=value)
+        return ttk.Checkbutton(f, text=text, variable=v, command=lambda: command(v.get())), v
+
+    # talk button: label + big change button
+    pf = ttk.Frame(f)
+    ptt_lbl = ttk.Label(pf, text="", style="Title.TLabel", width=12)
+    ptt_lbl.pack(side="left")
+    ttk.Button(pf, text="Change...", command=change_ptt).pack(side="left")
+    row("Talk button / key", pf)
+
+    theme_labels = {k: v["label"] for k, v in THEMES.items()}
+
+    def theme_changed(e):
+        set_theme({v: k for k, v in theme_labels.items()}[th.get()])
+    th = ttk.Combobox(f, state="readonly", width=44, values=list(theme_labels.values()))
+    th.set(theme_labels.get(cfg["theme"], theme_labels[DEFAULT_THEME]))
+    th.bind("<<ComboboxSelected>>", theme_changed)
+    row("Theme", th)
+    row("How it works", combo("mode", MODE_LABELS))
+
+    mics = ["(Windows default)"] + input_devices()
+    mic = ttk.Combobox(f, state="readonly", width=44, values=mics)
+    mic.set(cfg["mic"] or mics[0])
+
+    def mic_changed(e):
+        setcfg("mic", "" if mic.get() == mics[0] else mic.get())
+        try:
+            open_stream()
+        except Exception as ex:
+            notify(f"Can't open that microphone: {ex}")
+    mic.bind("<<ComboboxSelected>>", mic_changed)
+    row("Microphone", mic)
+    meter = ttk.Progressbar(f, maximum=100, length=300)
+    row("Mic level", meter)
+
+    row("Open chat by", combo("chat_focus", FOCUS_LABELS))
+    cw = ttk.Spinbox(f, from_=0, to=5, increment=0.5, width=6,
+                     command=lambda: setcfg("cancel_window", float(cw.get())))
+    cw.set(cfg["cancel_window"])
+    row("Cancel window (sec)", cw)
+
+    model = ttk.Combobox(f, state="readonly", width=20, values=MODELS)
+    model.set(cfg["model"])
+    model.bind("<<ComboboxSelected>>", lambda e: (setcfg("model", model.get()), reload_model()))
+    row("Speech model", model)
+
+    dev_labels = {"cpu": "CPU (works everywhere)",
+                  "cuda": "NVIDIA GPU (faster; one-time ~1 GB download)"}
+    dev_inv = {v: k for k, v in dev_labels.items()}
+    dev = ttk.Combobox(f, state="readonly", width=44, values=list(dev_labels.values()))
+    dev.set(dev_labels.get(cfg["device"], dev_labels["cpu"]))
+    dev.bind("<<ComboboxSelected>>", lambda e: (setcfg("device", dev_inv[dev.get()]), reload_model()))
+    row("Run speech on", dev)
+
+    c1, _ = check("Beeps", cfg["beeps"], lambda v: setcfg("beeps", v))
+    c2, _ = check("On-screen text (listening / what I heard / sent)", cfg["overlay"],
+                  lambda v: setcfg("overlay", v))
+    c3, autostart_var = check("Start with Windows", autostart_on(), lambda v: toggle_autostart())
+    c4, paused_var = check("Pause voice (nothing is recorded or sent)", paused, lambda v: set_paused(v))
+    for c in (c1, c2, c3, c4):
+        row("", c)
+
+    vocab = tk.Text(f, width=46, height=3, wrap="word", insertbackground=T["accent"], **field_kw)
+    vocab.insert("1.0", cfg["extra_vocab"])
+    vocab.bind("<FocusOut>", lambda e: setcfg("extra_vocab", vocab.get("1.0", "end").strip()))
+    row("Extra words\n(names, guild...)", vocab)
+
+    hist = tk.Listbox(f, width=60, height=6, activestyle="none", **field_kw)
+    row("Recent", hist)
+
+    bf = ttk.Frame(f)
+    ttk.Button(bf, text="Open settings folder", command=lambda: os.startfile(APPDIR)).pack(side="left")
+    ttk.Button(bf, text="Close", command=lambda: close()).pack(side="left", padx=8)
+    ttk.Button(bf, text="Quit SayCast", command=lambda: tray and tray.stop()).pack(side="left")
+    row("", bf)
+
+    w._save_vocab = lambda: setcfg("extra_vocab", vocab.get("1.0", "end").strip())
+
+    def close():
+        w._save_vocab()
+        w.destroy()
+    w.protocol("WM_DELETE_WINDOW", close)
+
+    shown = [None]
+
+    def poll():
+        if not w.winfo_exists():
+            return
+        meter["value"] = min(100, level ** 0.5 * 100)
+        ptt_lbl.config(text=cfg["ptt"] or "(not set)")
+        paused_var.set(paused)
+        autostart_var.set(autostart_on())
+        snap = list(history)
+        if snap != shown[0]:
+            shown[0] = snap
+            hist.delete(0, "end")
+            for t, st, tx in reversed(snap):
+                hist.insert("end", f"{t}  [{st}]  {tx}")
+        w.after(150, poll)
+    poll()
+    w.lift()
+    w.focus_force()
+
+
+def set_theme(name: str):
+    """Switch theme from any thread (tray menu or settings window)."""
+    def apply():
+        setcfg("theme", name)
+        overlay and overlay.restyle()
+        if settings_win is not None and settings_win.winfo_exists():
+            settings_win._save_vocab()
+            settings_win.destroy()
+            open_settings_window()
+    ui_q.put(apply)
+
+
+def gui_thread():
+    global gui_root, overlay
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp text on high-DPI screens
+    except Exception:
+        pass
+    load_pixel_font()
+    gui_root = tk.Tk()
+    gui_root.withdraw()
+    overlay = Overlay(gui_root)
+
+    def pump():
+        while True:
+            try:
+                ui_q.get_nowait()()
+            except queue.Empty:
+                break
+            except Exception as e:
+                log(f"[ui error] {e}")
+        gui_root.after(50, pump)
+    pump()
+    gui_root.mainloop()
+
+
+# ------------------------------------------------------------------ tray ----
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def launch_cmd() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return f'"{pyw}" "{os.path.abspath(__file__)}"'
+
+
+def autostart_on() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, "SayCast")
+        return True
+    except OSError:
+        return False
+
+
+def theme_item(key: str, label: str):
+    # pystray only accepts callbacks with 0-2 positional params, so close over `key` instead of a default arg
+    return pystray.MenuItem(label, lambda i, it: set_theme(key), radio=True,
+                            checked=lambda i: cfg["theme"] == key)
+
+
+def migrate_autostart():
+    """Old 'talk2txt' Run entry pointed at the old exe; swap it for SayCast."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE) as k:
+            winreg.QueryValueEx(k, "talk2txt")
+            winreg.DeleteValue(k, "talk2txt")
+            winreg.SetValueEx(k, "SayCast", 0, winreg.REG_SZ, launch_cmd())
+    except OSError:
+        pass
+
+
+def toggle_autostart(icon=None, item=None):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if autostart_on():
+            winreg.DeleteValue(k, "SayCast")
+        else:
+            winreg.SetValueEx(k, "SayCast", 0, winreg.REG_SZ, launch_cmd())
+
+
+def change_ptt(icon=None, item=None):
+    global capture_cb
+    capture_cb = finish_capture
+    show("Press the mouse side button or key you want to use for talking  (Esc = cancel)", "#5dade2")
+    log("Waiting for you to press the new talk button...")
+
+
+def set_paused(v: bool):
+    global paused
+    paused = v
+    set_status("idle", "paused" if paused else "ready")
+
+
+def quit_app(icon, item):
+    icon.stop()
+
+
+def setup(icon):
+    icon.visible = True
+    set_status("load", "starting")
+    threading.Thread(target=gui_thread, daemon=True).start()
+    reload_model()
+    threading.Thread(target=worker, daemon=True).start()
+    global mouse_listener, kb_listener
+    mouse_listener = mouse.Listener(on_click=on_click, win32_event_filter=mouse_filter)
+    kb_listener = keyboard.Listener(on_press=on_key_press, on_release=on_key_release,
+                                    win32_event_filter=key_filter)
+    mouse_listener.start()
+    kb_listener.start()
+    try:
+        open_stream()
+    except Exception as e:
+        notify(f"Can't open the microphone: {e}")
+    if not ptt:  # first run: open settings (tray icon may be hidden in the ^ overflow) and ask for a button
+        ui_q.put(open_settings_window)
+        change_ptt()
+
+
+def selftest():
+    assert str_to_ptt(ptt_to_str(mouse.Button.x1)) == mouse.Button.x1
+    assert str_to_ptt(ptt_to_str(keyboard.Key.f13)) == keyboard.Key.f13
+    assert str_to_ptt(ptt_to_str(keyboard.KeyCode.from_char("`"))) == keyboard.KeyCode.from_char("`")
+    assert str_to_ptt("garbage") is None
+    assert clean("l f m heroic dps and tank") == "LFM heroic DPS and tank"
+    assert clean("/cast Fireball") is None
+    assert clean("/s hello") == "/s hello"
+    assert clean("Thank you.") is None
+    assert len(clean("a" * 400)) == MAX_CHARS
+    print("selftest ok")
+
+
+def main():
+    load_cfg()
+    migrate_autostart()
+    if not os.path.exists(CFG_FILE):
+        save_cfg()
+    # one copy at a time (the handle must stay alive for the whole run)
+    global _mutex
+    _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "SayCast-single-instance")
+    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return
+    global tray
+    menu = pystray.Menu(  # default=True: left-clicking the tray icon opens Settings
+        pystray.MenuItem("Settings...", lambda i, it: ui_q.put(open_settings_window), default=True),
+        pystray.MenuItem("Change talk button", change_ptt),
+        pystray.MenuItem("Theme", pystray.Menu(*(theme_item(k, t["label"]) for k, t in THEMES.items()))),
+        pystray.MenuItem("Pause voice", lambda i, it: set_paused(not paused), checked=lambda i: paused),
+        pystray.MenuItem("Start with Windows", toggle_autostart, checked=lambda i: autostart_on()),
+        pystray.MenuItem("Quit", quit_app),
+    )
+    tray = pystray.Icon("SayCast", logo("#3498db", 4), "SayCast", menu)
+    tray.run(setup)
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
+    else:
+        main()

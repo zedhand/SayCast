@@ -1,0 +1,77 @@
+# SayCast
+
+**Talk to your WoW chat instead of typing it.** Hold a button, speak, let go. SayCast transcribes your voice locally with Whisper and sends the line to WoW chat. Nothing leaves your PC.
+
+## About
+
+SayCast is a small Windows tray app for players who would rather talk than type mid-fight. It is built to be a safe chat aid and nothing more:
+
+- **Private.** Speech recognition runs on your machine ([faster-whisper](https://github.com/SYSTRAN/faster-whisper)), on CPU or an NVIDIA GPU. No cloud, no account, no telemetry.
+- **Easy.** One exe, one tray icon. First run asks you to press the button you want to talk with.
+- **Safe by design.** One message per press, chat channels only, WoW must be the active window, and a ~1 second cancel window before anything is sent.
+- **WoW-aware.** Whisper is primed with a built-in WoW vocabulary plus your own extra words (names, terms).
+- **Looks the part.** Minimal dark/light themes by default, plus five optional pixel-art themes (Parchment, Arcane, Fel, Frost, Ember) using the free Press Start 2P font. No Blizzard art or trademarks.
+
+SayCast is an independent fan project. It is not affiliated with or endorsed by Blizzard Entertainment.
+
+## Install
+
+1. Download `SayCast.exe` from the [Releases](https://github.com/zedhand/SayCast/releases) page, or build it yourself (below), or run `python saycast.py`.
+2. The unsigned exe may trigger a SmartScreen warning: **More info > Run anyway**. Startup takes a few seconds (single-file exe unpacks itself).
+3. First run downloads the speech model (~500 MB for `small.en`).
+
+## Use it
+
+1. Run SayCast. A tray icon appears (it may hide under the **^** arrow; drag it out).
+2. First run: press the mouse side button or key you want to hold to talk. SayCast swallows that button system-wide while it runs, so WoW (and other apps) never see it.
+3. In WoW: hold the button, speak, release. You get ~1 second to cancel (Esc, or press the talk button again), then it opens chat, pastes, and presses Enter.
+
+Left-click the tray icon for **Settings**:
+
+| Setting | Notes |
+|---|---|
+| Talk button | Mouse side button or any key |
+| Hold / toggle mode | Hold to talk, or press once to start and again to stop |
+| Microphone | Picker with a live level meter |
+| Theme | Minimal (dark/light) or one of five pixel themes |
+| Device | CPU, or NVIDIA GPU (downloads ~1 GB of CUDA libraries once into `%APPDATA%\SayCast\cuda`; falls back to CPU on failure) |
+| Speech model | `tiny.en`, `base.en`, `small.en` (default), `medium.en`, `large-v3-turbo` |
+| Extra words | Names and terms Whisper should spell correctly |
+| Recent messages | What was sent lately |
+| Start with Windows | Optional |
+
+Settings save as you change them. The tray menu also has Pause and Quit.
+
+## Safety rules (on purpose)
+
+- One chat message per press. Never splits, repeats or queues. Over 255 characters is trimmed.
+- Lines starting with `/` are blocked unless they are a chat channel (`/s /p /g /w /y /i /ra /o /r /1-5`). No `/cast`, `/use`, macros.
+- Only sends while the WoW window is the active window (title must contain "World of Warcraft").
+- Never reads or writes game memory or files. Input is synthetic keyboard/mouse only, so **no third-party tool is guaranteed ban-proof**. Use at your own risk.
+
+## Known limits
+
+- If the chat box is already open when you talk, the first Enter sends/closes it. Start with chat closed.
+- The on-screen text needs WoW in windowed or borderless mode (not exclusive fullscreen).
+- Windows only.
+
+## Build from source
+
+Needs Python 3.10+ on PATH. From the project folder:
+
+```
+build.bat
+```
+
+This installs the dependencies, builds the icon, and writes `dist\SayCast.exe`. Self-check: `python saycast.py --selftest`.
+
+## Files
+
+- `saycast.py` the app. `brand.py` logo and themes. `make_icon.py` icon builder. `build.bat` builds the exe.
+- `assets\` Press Start 2P pixel font (SIL Open Font License, included).
+- `docs\` WoW glossary and slang lists, plus development notes.
+- Settings, log and calibration live in `%APPDATA%\SayCast\`.
+
+## Credits
+
+[faster-whisper](https://github.com/SYSTRAN/faster-whisper), [pynput](https://github.com/moses-palmer/pynput), [pystray](https://github.com/moses-palmer/pystray), [Press Start 2P](https://fonts.google.com/specimen/Press+Start+2P) (OFL).

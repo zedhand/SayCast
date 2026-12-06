@@ -74,6 +74,10 @@ This installs the dependencies, builds the icon, and writes `dist\SayCast.exe`. 
 - `docs\` WoW glossary and slang lists, plus development notes.
 - Settings, log and calibration live in `%APPDATA%\SayCast\`.
 
+## License
+
+Free and open source under the [MIT License](LICENSE). Use it, change it, share it.
+
 ## Credits
 
 [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [pynput](https://github.com/moses-palmer/pynput), [pystray](https://github.com/moses-palmer/pystray), [Press Start 2P](https://fonts.google.com/specimen/Press+Start+2P) (OFL).

@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt pyflakes
+      - run: python -m pyflakes saycast.py brand.py make_icon.py
+      - run: python saycast.py --selftest
+
+  release:
+    # Pushing a tag like v1.0.0 builds SayCast.exe and publishes it with a SHA-256 checksum.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: .\build.bat
+        shell: cmd
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash dist\SayCast.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  SayCast.exe" | Set-Content dist\SayCast.exe.sha256
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist\SayCast.exe dist\SayCast.exe.sha256 --title "SayCast ${{ github.ref_name }}" --generate-notes

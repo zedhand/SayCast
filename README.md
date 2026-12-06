@@ -43,7 +43,10 @@ Left-click the tray icon for **Settings**:
 | Theme | Minimal (dark/light) or one of five pixel themes |
 | Device | CPU, or NVIDIA GPU (downloads ~1 GB of CUDA libraries once into `%APPDATA%\SayCast\cuda`; falls back to CPU on failure) |
 | Speech model | `tiny.en`, `base.en`, `small.en` (default), `medium.en`, `large-v3-turbo` |
+| Language | English (default), Spanish, German, French, Portuguese, Italian, Russian, Korean, Chinese, or auto-detect. Non-English uses the multilingual model of the same size (a one-time download). The "slash party" channel words stay English |
 | Extra words | Names and terms Whisper should spell correctly |
+| Shortcuts | One per line, `phrase = text to send`. Example: `inc = Incoming!` or `ready check = Ready check, please`. Shortcut text still goes through the slash-command block |
+| Check for updates | Off by default. When on, SayCast asks github.com once at start for the latest release number and shows a tray message if there is a newer one. Nothing about you is sent |
 | Recent messages | What was sent lately |
 | Start with Windows | Optional |
 

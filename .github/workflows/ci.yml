@@ -35,6 +35,11 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
+      - name: Tag must match VERSION in saycast.py
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path saycast.py -Pattern '^VERSION = "(.+?)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match VERSION $v" }
       - run: .\build.bat
         shell: cmd
       - name: Checksum

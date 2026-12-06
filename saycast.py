@@ -74,8 +74,12 @@ DEFAULTS = {
     "min_hold": 0.35,            # ignore accidental taps (seconds)
     "window_title": "World of Warcraft",
     "extra_vocab": "",           # your own words/names, e.g. your guild and character names
-    "replacements": {},          # extra {"heard": "written"} fixes
+    "replacements": {},          # shortcuts / fixes: {"heard": "written"} (editable in Settings)
+    "language": "en",            # spoken language code, or "auto"; non-English uses the multilingual models
+    "check_updates": False,      # opt-in: ask github.com for a newer release on start
 }
+VERSION = "1.0.0"                # must match the release tag (v1.0.0); CI checks this
+RELEASES_API = "https://api.github.com/repos/zedhand/SayCast/releases/latest"
 MAX_CHARS = 255                  # WoW chat limit; longer text is trimmed, never split
 CALIBRATE_KEY = "c"              # used with Ctrl+Alt
 SAMPLE_RATE = 16000
@@ -125,6 +129,45 @@ CHANNELS = {"say": "/s", "party": "/p", "guild": "/g", "raid": "/ra", "yell": "/
             "one": "/1", "two": "/2", "three": "/3", "four": "/4", "five": "/5",
             "1": "/1", "2": "/2", "3": "/3", "4": "/4", "5": "/5"}
 CHANNEL_RE = re.compile(r"^(?:forward\s+)?slash\s+(" + "|".join(CHANNELS) + r")\b[\s,.:;!?-]*(.*)$", re.I | re.S)
+
+
+LANGUAGES = {"en": "English", "es": "Spanish", "de": "German", "fr": "French", "pt": "Portuguese",
+             "it": "Italian", "ru": "Russian", "ko": "Korean", "zh": "Chinese", "auto": "Auto-detect"}
+
+
+def model_name() -> str:
+    """The *.en models only know English; any other language needs the multilingual model of the same size."""
+    m = cfg["model"]
+    return m if cfg["language"] == "en" else m.removesuffix(".en")
+
+
+def newer(tag: str, current: str) -> bool:
+    def v(s):
+        return tuple(int(x) for x in re.findall(r"\d+", s)[:3])
+    return v(tag) > v(current)
+
+
+def check_for_update():
+    """Opt-in (check_updates). Only asks GitHub for the latest release tag; sends nothing about you."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(RELEASES_API, headers={"User-Agent": "SayCast"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            tag = json.load(r)["tag_name"]
+        if newer(tag, VERSION):
+            notify(f"SayCast {tag} is available: github.com/zedhand/SayCast/releases")
+    except Exception as e:
+        log(f"[update] check failed: {e}")
+
+
+def parse_shortcuts(text: str) -> dict:
+    """Settings box, one per line: 'phrase = what to send'."""
+    out = {}
+    for line in text.splitlines():
+        k, _, v = line.partition("=")
+        if k.strip() and v.strip():
+            out[k.strip()] = v.strip()
+    return out
 
 
 def load_glossary() -> "re.Pattern | None":
@@ -531,7 +574,8 @@ def worker():
         audio = jobs.get()
         try:
             prompt = (VOCAB + " " + cfg["extra_vocab"]).strip()
-            segments, _ = model.transcribe(audio, language="en", vad_filter=True, beam_size=1,
+            segments, _ = model.transcribe(audio, language=None if cfg["language"] == "auto" else cfg["language"],
+                                           vad_filter=True, beam_size=1,
                                            condition_on_previous_text=False, initial_prompt=prompt)
             text = clean(" ".join(s.text for s in segments))
             if not text:
@@ -676,7 +720,7 @@ def reload_model():
                     download_cuda_libs()
                 add_cuda_to_path()
             from faster_whisper import WhisperModel
-            path = fetch_model(cfg["model"])
+            path = fetch_model(model_name())
             show("Loading speech model...", "#5dade2")
             try:
                 m = WhisperModel(path, device=device,
@@ -693,7 +737,7 @@ def reload_model():
             model = m
             model_ready.set()
             set_status("idle", "ready")
-            show(f"Ready ({cfg['device'].upper()}, {cfg['model']})", "#58d68d", 2000)
+            show(f"Ready ({cfg['device'].upper()}, {model_name()})", "#58d68d", 2000)
             beep(660, 80)
             beep(990, 120)
             if ptt:
@@ -997,7 +1041,7 @@ def open_settings_window():
     T = theme()
     apply_style(root, T)
     w = settings_win = tk.Toplevel(root)
-    w.title("SayCast")
+    w.title(f"SayCast {VERSION}")
     w.resizable(False, False)
     w.configure(bg=T["bg"])
     style_titlebar(w, T)
@@ -1088,6 +1132,12 @@ def open_settings_window():
     model.bind("<<ComboboxSelected>>", lambda e: (setcfg("model", model.get()), reload_model()))
     row("Speech model", model)
 
+    lang_inv = {v: k for k, v in LANGUAGES.items()}
+    lang = ttk.Combobox(f, state="readonly", width=20, values=list(LANGUAGES.values()))
+    lang.set(LANGUAGES.get(cfg["language"], "English"))
+    lang.bind("<<ComboboxSelected>>", lambda e: (setcfg("language", lang_inv[lang.get()]), reload_model()))
+    row("Language", lang)
+
     dev_labels = {"cpu": "CPU (works everywhere)",
                   "cuda": "NVIDIA GPU (faster; one-time ~1 GB download)"}
     dev_inv = {v: k for k, v in dev_labels.items()}
@@ -1101,13 +1151,20 @@ def open_settings_window():
                   lambda v: setcfg("overlay", v))
     c3, autostart_var = check("Start with Windows", autostart_on(), lambda v: toggle_autostart())
     c4, paused_var = check("Pause voice (nothing is recorded or sent)", paused, lambda v: set_paused(v))
-    for c in (c1, c2, c3, c4):
+    c5, _ = check("Check for updates on start (contacts github.com)", cfg["check_updates"],
+                  lambda v: setcfg("check_updates", v))
+    for c in (c1, c2, c3, c4, c5):
         row("", c)
 
     vocab = tk.Text(f, width=46, height=3, wrap="word", insertbackground=T["accent"], **field_kw)
     vocab.insert("1.0", cfg["extra_vocab"])
     vocab.bind("<FocusOut>", lambda e: setcfg("extra_vocab", vocab.get("1.0", "end").strip()))
     row("Extra words\n(names, guild...)", vocab)
+
+    shortcuts = tk.Text(f, width=46, height=4, wrap="word", insertbackground=T["accent"], **field_kw)
+    shortcuts.insert("1.0", "\n".join(f"{k} = {v}" for k, v in cfg["replacements"].items()))
+    shortcuts.bind("<FocusOut>", lambda e: setcfg("replacements", parse_shortcuts(shortcuts.get("1.0", "end"))))
+    row("Shortcuts\n(say = send)\ninc = Incoming!", shortcuts)
 
     hist = tk.Listbox(f, width=60, height=6, activestyle="none", **field_kw)
     row("Recent", hist)
@@ -1118,7 +1175,10 @@ def open_settings_window():
     ttk.Button(bf, text="Quit SayCast", command=lambda: tray and tray.stop()).pack(side="left")
     row("", bf)
 
-    w._save_vocab = lambda: setcfg("extra_vocab", vocab.get("1.0", "end").strip())
+    def save_texts():
+        setcfg("extra_vocab", vocab.get("1.0", "end").strip())
+        setcfg("replacements", parse_shortcuts(shortcuts.get("1.0", "end")))
+    w._save_vocab = save_texts
 
     def close():
         w._save_vocab()
@@ -1253,6 +1313,8 @@ def setup(icon):
     set_status("load", "starting")
     threading.Thread(target=gui_thread, daemon=True).start()
     reload_model()
+    if cfg["check_updates"]:
+        threading.Thread(target=check_for_update, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
     global mouse_listener, kb_listener
     mouse_listener = mouse.Listener(on_click=on_click, win32_event_filter=mouse_filter)
@@ -1300,6 +1362,19 @@ def selftest():
     assert clean("slash whisper Bob, thanks for the heal") == "/w Bob thanks for the heal"
     assert clean("slash raid") is None and clean("slash whisper Bob") is None
     assert clean("slash cast fireball") == "slash cast fireball"  # unknown words stay plain chat text
+    cfg["replacements"] = parse_shortcuts("inc = Incoming!\n junk line \nready check = Ready check, please\n= x")
+    assert cfg["replacements"] == {"inc": "Incoming!", "ready check": "Ready check, please"}
+    assert clean("ok inc from the left") == "ok Incoming! from the left"
+    assert clean("ready check") == "Ready check, please"
+    cfg["replacements"] = {}
+    cfg["model"], cfg["language"] = "small.en", "en"
+    assert model_name() == "small.en"
+    cfg["language"] = "es"
+    assert model_name() == "small"
+    cfg["model"] = "large-v3-turbo"
+    assert model_name() == "large-v3-turbo"
+    cfg["model"], cfg["language"] = "small.en", "en"
+    assert newer("v1.0.1", "1.0.0") and newer("v1.10.0", "1.9.0") and not newer("v1.0.0", "1.0.0")
     for plain in ("how do I tow the cow to the map", "set bonus and hard res", "the mod is a rap and a pom"):
         assert clean(plain) == plain, clean(plain)  # glossary must never recase ordinary words
     assert clean("/cast Fireball") is None

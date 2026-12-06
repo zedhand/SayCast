@@ -40,6 +40,11 @@ os.makedirs(APPDIR, exist_ok=True)
 CFG_FILE = os.path.join(APPDIR, "settings.json")
 CLICK_FILE = os.path.join(APPDIR, "click_point.json")
 LOG_FILE = os.path.join(APPDIR, "SayCast.log")
+try:  # keep the log from growing forever
+    if os.path.getsize(LOG_FILE) > 1_000_000:
+        os.replace(LOG_FILE, LOG_FILE + ".old")
+except OSError:
+    pass
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 if sys.stdout is None:  # windowed .exe has no console; libraries still print
     sys.stdout = sys.stderr = open(LOG_FILE, "a", buffering=1, encoding="utf-8")
@@ -494,7 +499,9 @@ def clean(text: str) -> "str | None":
             return None
     if len(text) > MAX_CHARS:
         log(f"[trim] {len(text)} chars -> {MAX_CHARS}")
-        text = text[:MAX_CHARS].rstrip()
+        text = text[:MAX_CHARS]
+        cut = text.rfind(" ")
+        text = (text[:cut] if cut > MAX_CHARS * 0.8 else text).rstrip()  # prefer ending on a whole word
     return text
 
 
@@ -1243,6 +1250,19 @@ def setup(icon):
         change_ptt()
 
 
+def clean_stale_temp():
+    """A killed or crashed one-file exe leaves its ~250 MB unpack folder in %TEMP%. We hold the
+    single-instance lock here, so any other SayCast folder (spotted by our font file) is stale."""
+    if not getattr(sys, "frozen", False):
+        return
+    import glob
+    import shutil
+    mine = os.path.normcase(sys._MEIPASS)
+    for d in glob.glob(os.path.join(os.path.dirname(mine), "_MEI*")):
+        if os.path.normcase(d) != mine and os.path.exists(os.path.join(d, "assets", "PressStart2P-Regular.ttf")):
+            shutil.rmtree(d, ignore_errors=True)
+
+
 def selftest():
     assert str_to_ptt(ptt_to_str(mouse.Button.x1)) == mouse.Button.x1
     assert str_to_ptt(ptt_to_str(keyboard.Key.f13)) == keyboard.Key.f13
@@ -1266,6 +1286,8 @@ def selftest():
     long = clean("/s " + "a" * 400)
     assert long.startswith("/s ") and len(long) == MAX_CHARS
     assert len(clean("a" * 400)) == MAX_CHARS
+    words = clean("word " * 80)
+    assert len(words) <= MAX_CHARS and words.endswith("word"), words[-8:]
     print("selftest ok")
 
 
@@ -1275,6 +1297,7 @@ def main():
     _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "SayCast-single-instance")
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         return
+    clean_stale_temp()
     load_cfg()
     migrate_autostart()
     if not os.path.exists(CFG_FILE):

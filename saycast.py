@@ -83,6 +83,17 @@ DEFAULTS = {
 }
 VERSION = "1.0.4"                # must match the release tag (v1.0.4); CI checks this
 RELEASES_API = "https://api.github.com/repos/zedhand/SayCast/releases/latest"
+
+
+def build_label() -> str:
+    """'1.0.4 (f2dc712)': the version plus the git commit this exe was built from ('+' = uncommitted changes,
+    'dev' = run from source). Shown in Settings, the tray tooltip and the log, so a stale build is obvious."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(base, "build_info.txt")) as f:
+            return f"{VERSION} ({f.read().strip()})"
+    except OSError:
+        return f"{VERSION} (dev)"
 MAX_CHARS = 255                  # WoW chat limit; longer text is trimmed, never split
 CALIBRATE_KEY = "c"              # used with Ctrl+Alt
 SAMPLE_RATE = 16000
@@ -339,7 +350,7 @@ def set_status(state: str, tip: str):
     colors = {"idle": "#2ecc71", "rec": "#e74c3c", "busy": "#f39c12", "load": "#3498db"}
     if tray:
         tray.icon = logo(colors[state], 4)
-        tray.title = "SayCast - " + tip
+        tray.title = f"SayCast {build_label()} - {tip}"
 
 
 # ----------------------------------------------------------------- WoW ------
@@ -1194,7 +1205,7 @@ def open_settings_window():
     T = theme()
     apply_style(root, T)
     w = settings_win = tk.Toplevel(root)
-    w.title(f"SayCast {VERSION}")
+    w.title(f"SayCast {build_label()}")
     w.resizable(False, False)
     w.configure(bg=T["bg"])
     style_titlebar(w, T)
@@ -1522,6 +1533,7 @@ def _fake_send(text: str, focus: str = "enter", wow_active: bool = True) -> tupl
 
 def selftest():
     global ptt, mouse_listener
+    assert build_label().startswith(VERSION + " (")
     assert split_channel("/p hi there") == ("/p", "hi there") and split_channel("/w Bob hi") == ("/w Bob", "hi")
     assert split_channel("hello /p") == (None, "hello /p") and split_channel("/s") == (None, "/s")
     assert split_channel("/w Bob") == (None, "/w Bob")
@@ -1602,6 +1614,7 @@ def main():
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         return
     clean_stale_temp()
+    log(f"SayCast {build_label()} starting")
     load_cfg()
     migrate_autostart()
     if not os.path.exists(CFG_FILE):
@@ -1626,5 +1639,7 @@ if __name__ == "__main__":
         selftest()
     elif "--modelcheck" in sys.argv:
         modelcheck()
+    elif "--version" in sys.argv:
+        print(f"SayCast {build_label()}")
     else:
         main()

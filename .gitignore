@@ -3,4 +3,5 @@ dist/
 __pycache__/
 *.spec
 saycast.ico
+build_info.txt
 docs/HANDOFF.md

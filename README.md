@@ -31,7 +31,7 @@ Start with **"slash" + a channel** and SayCast sends the rest to that channel, w
 
 > "Slash party, don't pull anything, we're waiting for mages" sends `/p don't pull anything, we're waiting for mages`
 
-Channels: `say`, `party`, `guild`, `raid`, `yell`, `instance`, `officer`, `reply`, `one` to `five` (or `1` to `5`), the short names WoW uses (`s p g ra y i o r`), and `whisper`/`tell`/`w` followed by a name ("slash whisper Bob thanks for the heal"). Anything else after "slash" (like "slash cast") is just sent as ordinary chat text, never as a command.
+Channels: `say`, `party`, `guild`, `raid`, `yell`, `instance`, `officer`, `reply`, `one` to `five` (or `1` to `5`), the short names WoW uses (`s p g ra y i o r`), and `whisper`/`tell`/`w` followed by a name ("slash whisper Bob thanks for the heal"). `emote` (or `me`) sends a one-line emote: "slash emote waves hello" becomes `/e waves hello`. Anything else after "slash" (like "slash cast") is just sent as ordinary chat text, never as a command.
 
 Say **only** the channel ("slash guild") to switch your chat box to it without sending anything. "Slash whisper Bob" with no message sets the whisper target.
 
@@ -51,10 +51,19 @@ Left-click the tray icon for **Settings**:
 | Extra words | Names and terms Whisper should spell correctly |
 | Shortcuts | One per line, `phrase = text to send`. Example: `inc = Incoming!` or `ready check = Ready check, please`. Shortcut text still goes through the slash-command block |
 | Check for updates | Off by default. When on, SayCast asks github.com once at start for the latest release number and shows a tray message if there is a newer one. Nothing about you is sent |
+| Listen after release | Keeps recording this long (default 0.2 s) after you let go, so the last word isn't clipped |
+| Practice mode | Shows what *would* be typed (for example `/g  +  hello`) and types nothing, so you can try channels and whispers without being in a group or having anyone online |
+| Copy diagnostics | Copies the build, your settings and the last log lines to the clipboard, for a bug report |
 | Recent messages | What was sent lately |
 | Start with Windows | Optional |
 
 Settings save as you change them. The tray menu also has Pause and Quit.
+
+## If something goes wrong
+- **Panic key: Ctrl+Alt+Shift+F12** switches off SayCast's mouse and keyboard hooks at once and releases the talk button. Turn them back on from the tray menu (**Input hooks**).
+- Tray menu **Pause voice** stops recording and sending without removing the hooks. **Quit** removes everything.
+- SayCast also checks every quarter second that Windows doesn't think your talk button is stuck down, and releases it if so (the log says `[heal]`).
+- Settings has **Copy diagnostics** for bug reports. The build label (version and git commit) is in the Settings title, the tray tooltip and the log.
 
 ## Safety rules (on purpose)
 

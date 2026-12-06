@@ -80,6 +80,8 @@ DEFAULTS = {
     "replacements": {},          # shortcuts / fixes: {"heard": "written"} (editable in Settings)
     "language": "en",            # spoken language code, or "auto"; non-English uses the multilingual models
     "check_updates": False,      # opt-in: ask github.com for a newer release on start
+    "release_tail": 0.2,         # keep listening this long after you let go, so the last word isn't clipped
+    "practice": False,           # show what would be typed, but type nothing (safe way to try channels/whispers)
 }
 VERSION = "1.0.5"                # must match the release tag (v1.0.5); CI checks this
 RELEASES_API = "https://api.github.com/repos/zedhand/SayCast/releases/latest"
@@ -100,7 +102,8 @@ SAMPLE_RATE = 16000
 
 ALLOWED_SLASH = {"/s", "/say", "/p", "/party", "/g", "/guild", "/w", "/whisper",
                  "/r", "/reply", "/y", "/yell", "/i", "/instance", "/ra", "/raid",
-                 "/o", "/officer", "/1", "/2", "/3", "/4", "/5"}
+                 "/o", "/officer", "/1", "/2", "/3", "/4", "/5", "/e", "/emote", "/me"}
+ONE_STEP = {"/e", "/emote", "/me"}  # emotes are plain one-line text, not a chat channel you can switch to
 
 # Whisper sometimes "hears" these in silence or noise; drop them.
 HALLUCINATIONS = {"thank you.", "thanks for watching!", "thank you for watching.",
@@ -140,7 +143,7 @@ REPLACEMENTS = {
 # so "slash cast ..." stays plain text and can never become a command.
 CHANNELS = {"say": "/s", "party": "/p", "guild": "/g", "raid": "/ra", "yell": "/y", "instance": "/i",
             "officer": "/o", "reply": "/r", "whisper": "/w", "tell": "/w",
-            "s": "/s", "p": "/p", "g": "/g", "ra": "/ra", "y": "/y", "i": "/i", "o": "/o", "r": "/r", "w": "/w",
+            "emote": "/e", "me": "/e", "s": "/s", "p": "/p", "g": "/g", "ra": "/ra", "y": "/y", "i": "/i", "o": "/o", "r": "/r", "w": "/w",
             "one": "/1", "two": "/2", "three": "/3", "four": "/4", "five": "/5",
             "1": "/1", "2": "/2", "3": "/3", "4": "/4", "5": "/5"}
 CHANNEL_RE = re.compile(r"^(?:forward\s+)?slash\s+(" + "|".join(CHANNELS) + r")\b[\s,.:;!?-]*(.*)$", re.I | re.S)
@@ -264,7 +267,7 @@ def load_cfg():
         pass
     except Exception as e:
         log(f"[settings] couldn't read {CFG_FILE}: {e}")
-    for key, lo, hi in (("cancel_window", 0, 5), ("max_record", 1, 120), ("min_hold", 0, 2)):
+    for key, lo, hi in (("cancel_window", 0, 5), ("max_record", 1, 120), ("min_hold", 0, 2), ("release_tail", 0, 1)):
         cfg[key] = min(max(cfg[key], lo), hi)  # a hand-edited 1e9 would make every send wait forever
     ptt = str_to_ptt(cfg["ptt"])
     try:
@@ -437,13 +440,19 @@ def tap(key):
 
 def split_channel(text: str):
     """'/p hello there' -> ('/p', 'hello there'); '/w Bob hi' -> ('/w Bob', 'hi'); no body -> (None, text)."""
-    if not text.startswith("/"):
+    if not text.startswith("/") or text.split(" ")[0].lower() in ONE_STEP:
         return None, text
     k = 2 if text.split(" ")[0].lower() in ("/w", "/whisper") else 1  # a whisper's first part includes the name
     parts = text.split(" ", k)
     if len(parts) > k and parts[k].strip():
         return " ".join(parts[:k]), parts[k]
     return None, text
+
+
+def practice_steps(text: str) -> str:
+    """What send_to_chat would type, for practice mode: '/g  +  hello' (channel step, then text step)."""
+    channel, body = split_channel(text)
+    return f"{channel}  +  {body}" if channel else text
 
 
 def send_to_chat(text: str) -> bool:
@@ -536,12 +545,14 @@ def start_recording():
     beep(880, 50)
 
 
-def stop_recording():
+def stop_recording(tail: bool = False):
     global recording
     if rec_timer:
         rec_timer.cancel()
     if not recording:
         return
+    if tail and cfg["release_tail"] > 0:
+        time.sleep(cfg["release_tail"])  # still recording: catches the end of the last word
     recording = False
     if not (settings_win is not None and settings_win.winfo_exists()):
         close_stream()
@@ -570,7 +581,7 @@ def ptt_down():
         return
     ptt_held = True
     if cfg["mode"] == "toggle":
-        stop_recording() if recording else start_recording()
+        stop_recording(tail=True) if recording else start_recording()
     else:
         start_recording()
 
@@ -579,7 +590,7 @@ def ptt_up():
     global ptt_held
     ptt_held = False
     if cfg["mode"] != "toggle":
-        stop_recording()
+        stop_recording(tail=True)
 
 
 def note(status: str, text: str):
@@ -606,6 +617,9 @@ def clean(text: str) -> "str | None":
             if not re.match(r"\w", rest):
                 log("[not sent] whisper needs a name")
                 return None
+        if cmd in ONE_STEP and not rest:
+            log("[not sent] an emote needs some text")
+            return None
         text = f"{cmd} {rest}".rstrip()  # channel only ("slash guild") just switches the chat box; no message is sent
     if text.startswith("/"):
         cmd = text.split(" ", 1)[0].lower()
@@ -655,6 +669,13 @@ def worker():
                     show("Cancelled", "#ff6b6b", 1200)
                     beep(330, 100)
                     continue
+            if cfg["practice"]:  # show exactly what would be typed; touch no keys, so it works anywhere
+                steps = practice_steps(text)
+                log(f"[practice] would type: {steps}")
+                note("practice (not typed)", text)
+                show(f"PRACTICE MODE, nothing typed:\n{steps}", "#5dade2", 3500)
+                beep(1000, 50)
+                continue
             if not wow_is_foreground():
                 log("[not sent] WoW isn't the active window")
                 note("not sent (WoW not active)", text)
@@ -973,6 +994,9 @@ def key_filter(msg, data):
     if msg not in (0x100, 0x101, 0x104, 0x105) or getattr(data, "dwExtraInfo", 0) == MAGIC:  # key down/up (+ sys)
         return True
     down = msg in (0x100, 0x104)
+    if down and data.vkCode == PANIC_VK and panic_pressed(data.vkCode):  # panic key: hooks off, input is yours
+        threading.Thread(target=panic, daemon=True).start()
+        return True
     if data.vkCode == 0x1B:  # Esc cancels a pending send, but only if it was pressed while the window was open
         if route(("k", 0x1B), cancel_armed.is_set(), down):
             if down:
@@ -1075,6 +1099,8 @@ def apply_style(root, T):
                 foreground=T["accent"])
     root.option_add("*TCombobox.font", font)
     root.option_add("*TSpinbox.font", font)
+    s.configure("Head.TLabel", font=(T["font"], int(T["size"] * (1.3 if T["pixel"] else 1.15)), "bold"),
+                foreground=T["accent"])
     s.configure("Dim.TLabel", foreground=T["dim"])
     root.option_add("*TCombobox*Listbox.background", T["field"])
     root.option_add("*TCombobox*Listbox.foreground", field_fg)
@@ -1186,10 +1212,10 @@ def _open_stream_locked():
     stream.start()
 
 
-FOCUS_LABELS = {"enter": "Press Enter to open chat (recommended)",
-                "click": "Click my saved chat line (Ctrl+Alt+C to set it)",
-                "none": "I open chat myself"}
-MODE_LABELS = {"hold": "Hold the button while talking", "toggle": "Press once to start, again to stop"}
+FOCUS_LABELS = {"enter": "Press Enter",
+                "click": "Click saved spot",
+                "none": "I open chat"}
+MODE_LABELS = {"hold": "Hold to talk", "toggle": "Press to start, again to stop"}
 MODELS = ["tiny.en", "base.en", "small.en", "medium.en", "large-v3-turbo"]
 
 
@@ -1203,6 +1229,10 @@ def open_settings_window():
         return
     T = theme()
     apply_style(root, T)
+    K = 0.66 if T["pixel"] else 1.0  # the pixel font is much wider, so use narrower fields
+
+    def cwid(n):
+        return max(8, int(n * K))
     w = settings_win = tk.Toplevel(root)
     w.title(f"SayCast {build_label()}")
     w.resizable(False, False)
@@ -1213,13 +1243,13 @@ def open_settings_window():
         w.iconphoto(True, w._icon)
     except Exception:
         pass
-    head = ttk.Frame(w, padding=(14, 12, 14, 0))
+    head = ttk.Frame(w, padding=(12, 6, 12, 0))
     head.pack(fill="x")
-    w._logo = ImageTk.PhotoImage(logo(None, 3))
-    ttk.Label(head, image=w._logo).pack(side="left", padx=(0, 12))
-    ttk.Label(head, text="SAYCAST" if T["pixel"] else "SayCast", style="Title.TLabel").pack(side="left")
-    tk.Frame(w, height=T["border"], bg=T["accent"]).pack(fill="x", padx=14, pady=(10, 0))
-    f = ttk.Frame(w, padding=14)
+    w._logo = ImageTk.PhotoImage(logo(None, 2))
+    ttk.Label(head, image=w._logo).pack(side="left", padx=(0, 8))
+    ttk.Label(head, text="SAYCAST" if T["pixel"] else "SayCast", style="Head.TLabel").pack(side="left")
+    tk.Frame(w, height=T["border"], bg=T["accent"]).pack(fill="x", padx=12, pady=(6, 0))
+    f = ttk.Frame(w, padding=(12, 8, 12, 10))
     f.pack()
     r = [0]
     field_kw = dict(bg=T["field"], fg=T.get("field_fg", T["fg"]), relief="flat", font=(T["font"], T["size"]),
@@ -1227,14 +1257,21 @@ def open_settings_window():
                     highlightcolor=T["accent"], selectbackground=T["accent"],
                     selectforeground=T["on_accent"])
 
-    def row(label, widget, **kw):
-        ttk.Label(f, text=label).grid(row=r[0], column=0, sticky="nw", pady=4, padx=(0, 12))
-        widget.grid(row=r[0], column=1, sticky="ew", pady=4, **kw)
+    def row(label, widget):  # full-width row
+        ttk.Label(f, text=label).grid(row=r[0], column=0, sticky="w", pady=2, padx=(0, 10))
+        widget.grid(row=r[0], column=1, columnspan=3, sticky="ew", pady=2)
         r[0] += 1
 
-    def combo(key, labels, width=44):
+    def pair(label_a, widget_a, label_b, widget_b):  # two settings side by side
+        ttk.Label(f, text=label_a).grid(row=r[0], column=0, sticky="w", pady=2, padx=(0, 10))
+        widget_a.grid(row=r[0], column=1, sticky="ew", pady=2, padx=(0, 18))
+        ttk.Label(f, text=label_b).grid(row=r[0], column=2, sticky="w", pady=2, padx=(0, 10))
+        widget_b.grid(row=r[0], column=3, sticky="ew", pady=2)
+        r[0] += 1
+
+    def combo(key, labels, width=None):
         inv = {v: k for k, v in labels.items()}
-        c = ttk.Combobox(f, state="readonly", width=width, values=list(labels.values()))
+        c = ttk.Combobox(f, state="readonly", width=width or cwid(26), values=list(labels.values()))
         c.set(labels.get(cfg[key], cfg[key]))
         c.bind("<<ComboboxSelected>>", lambda e: setcfg(key, inv[c.get()]))
         return c
@@ -1243,22 +1280,32 @@ def open_settings_window():
         v = tk.BooleanVar(value=value)
         return ttk.Checkbutton(f, text=text, variable=v, command=lambda: command(v.get())), v
 
-    # talk button: label + big change button
-    pf = ttk.Frame(f)
-    ptt_lbl = ttk.Label(pf, text="", style="Title.TLabel", width=12)
+    def spin(key, hi, step):  # number box that ignores typed text which isn't a number
+        sb = ttk.Spinbox(f, from_=0, to=hi, increment=step, width=6)
+
+        def changed():
+            try:
+                setcfg(key, max(0.0, min(float(hi), float(sb.get()))))
+            except ValueError:
+                pass
+        sb.config(command=changed)
+        sb.set(cfg[key])
+        return sb
+
+    pf = ttk.Frame(f)  # talk button: current key + change button
+    ptt_lbl = ttk.Label(pf, text="", style="Head.TLabel", width=11)
     ptt_lbl.pack(side="left")
     ttk.Button(pf, text="Change...", command=change_ptt).pack(side="left")
-    row("Talk button / key", pf)
 
     theme_labels = {k: v["label"] for k, v in THEMES.items()}
 
     def theme_changed(e):
         set_theme({v: k for k, v in theme_labels.items()}[th.get()])
-    th = ttk.Combobox(f, state="readonly", width=44, values=list(theme_labels.values()))
+    th = ttk.Combobox(f, state="readonly", width=cwid(26), values=list(theme_labels.values()))
     th.set(theme_labels.get(cfg["theme"], theme_labels[DEFAULT_THEME]))
     th.bind("<<ComboboxSelected>>", theme_changed)
-    row("Theme", th)
-    row("How it works", combo("mode", MODE_LABELS))
+    pair("Talk button", pf, "Theme", th)
+    pair("How it works", combo("mode", MODE_LABELS), "Open chat by", combo("chat_focus", FOCUS_LABELS))
 
     try:
         if not stream:
@@ -1266,7 +1313,7 @@ def open_settings_window():
     except Exception as ex:
         notify(f"Can't open the microphone: {ex}")
     mics = ["(Windows default)"] + input_devices()
-    mic = ttk.Combobox(f, state="readonly", width=44, values=mics)
+    mic = ttk.Combobox(f, state="readonly", width=cwid(60), values=mics)
     mic.set(cfg["mic"] or mics[0])
 
     def mic_changed(e):
@@ -1277,66 +1324,66 @@ def open_settings_window():
             notify(f"Can't open that microphone: {ex}")
     mic.bind("<<ComboboxSelected>>", mic_changed)
     row("Microphone", mic)
-    meter = ttk.Progressbar(f, maximum=100, length=300)
+    meter = ttk.Progressbar(f, maximum=100, length=200)
     row("Mic level", meter)
 
-    row("Open chat by", combo("chat_focus", FOCUS_LABELS))
-    def cw_changed():
-        try:
-            setcfg("cancel_window", max(0.0, min(5.0, float(cw.get()))))
-        except ValueError:
-            pass  # typed text that isn't a number: keep the old value
-    cw = ttk.Spinbox(f, from_=0, to=5, increment=0.5, width=6, command=cw_changed)
-    cw.set(cfg["cancel_window"])
-    row("Cancel window (sec)", cw)
-
-    model = ttk.Combobox(f, state="readonly", width=20, values=MODELS)
+    model = ttk.Combobox(f, state="readonly", width=cwid(26), values=MODELS)
     model.set(cfg["model"])
     model.bind("<<ComboboxSelected>>", lambda e: (setcfg("model", model.get()), reload_model()))
-    row("Speech model", model)
-
     lang_inv = {v: k for k, v in LANGUAGES.items()}
-    lang = ttk.Combobox(f, state="readonly", width=20, values=list(LANGUAGES.values()))
+    lang = ttk.Combobox(f, state="readonly", width=cwid(26), values=list(LANGUAGES.values()))
     lang.set(LANGUAGES.get(cfg["language"], "English"))
     lang.bind("<<ComboboxSelected>>", lambda e: (setcfg("language", lang_inv[lang.get()]), reload_model()))
-    row("Language", lang)
+    pair("Speech model", model, "Language", lang)
 
-    dev_labels = {"cpu": "CPU (works everywhere)",
-                  "cuda": "NVIDIA GPU (faster; one-time ~1 GB download)"}
+    dev_labels = {"cpu": "CPU (works everywhere)", "cuda": "NVIDIA GPU (~1 GB download)"}
     dev_inv = {v: k for k, v in dev_labels.items()}
-    dev = ttk.Combobox(f, state="readonly", width=44, values=list(dev_labels.values()))
+    dev = ttk.Combobox(f, state="readonly", width=cwid(26), values=list(dev_labels.values()))
     dev.set(dev_labels.get(cfg["device"], dev_labels["cpu"]))
     dev.bind("<<ComboboxSelected>>", lambda e: (setcfg("device", dev_inv[dev.get()]), reload_model()))
-    row("Run speech on", dev)
+    pair("Run speech on", dev, "Cancel window (s)", spin("cancel_window", 5, 0.5))
+    pair("Listen after release (s)", spin("release_tail", 1, 0.1), "", ttk.Label(f, text=""))
 
     c1, _ = check("Beeps", cfg["beeps"], lambda v: setcfg("beeps", v))
-    c2, _ = check("On-screen text (listening / what I heard / sent)", cfg["overlay"],
-                  lambda v: setcfg("overlay", v))
+    c2, _ = check("On-screen text", cfg["overlay"], lambda v: setcfg("overlay", v))
     c3, autostart_var = check("Start with Windows", autostart_on(), lambda v: toggle_autostart())
-    c4, paused_var = check("Pause voice (nothing is recorded or sent)", paused, lambda v: set_paused(v))
-    c5, _ = check("Check for updates on start (contacts github.com)", cfg["check_updates"],
+    c4, paused_var = check("Pause voice", paused, lambda v: set_paused(v))
+    c5, _ = check("Check for updates (contacts github.com)", cfg["check_updates"],
                   lambda v: setcfg("check_updates", v))
-    for c in (c1, c2, c3, c4, c5):
-        row("", c)
+    c6, _ = check("Practice mode (type nothing)", cfg["practice"], lambda v: setcfg("practice", v))
+    for i, c in enumerate((c1, c2, c3, c4, c5, c6)):  # two columns
+        c.grid(row=r[0] + i // 2, column=(i % 2) * 2, columnspan=2, sticky="w", pady=1)
+    r[0] += 3
 
-    vocab = tk.Text(f, width=46, height=3, wrap="word", insertbackground=T["accent"], **field_kw)
+    tf = ttk.Frame(f)  # extra words and shortcuts side by side
+    ttk.Label(tf, text="Extra words (names)", style="Dim.TLabel").grid(row=0, column=0, sticky="w")
+    vocab = tk.Text(tf, width=cwid(31), height=3, wrap="word", insertbackground=T["accent"], **field_kw)
     vocab.insert("1.0", cfg["extra_vocab"])
     vocab.bind("<FocusOut>", lambda e: setcfg("extra_vocab", vocab.get("1.0", "end").strip()))
-    row("Extra words\n(names, guild...)", vocab)
-
-    shortcuts = tk.Text(f, width=46, height=4, wrap="word", insertbackground=T["accent"], **field_kw)
+    vocab.grid(row=1, column=0, padx=(0, 12))
+    ttk.Label(tf, text="Shortcuts: say = send", style="Dim.TLabel").grid(row=0, column=1, sticky="w")
+    shortcuts = tk.Text(tf, width=cwid(31), height=3, wrap="word", insertbackground=T["accent"], **field_kw)
     shortcuts.insert("1.0", "\n".join(f"{k} = {v}" for k, v in cfg["replacements"].items()))
     shortcuts.bind("<FocusOut>", lambda e: setcfg("replacements", parse_shortcuts(shortcuts.get("1.0", "end"))))
-    row("Shortcuts\n(say = send)\ninc = Incoming!", shortcuts)
+    shortcuts.grid(row=1, column=1)
+    tf.grid(row=r[0], column=0, columnspan=4, sticky="w", pady=(8, 2))
+    r[0] += 1
 
-    hist = tk.Listbox(f, width=60, height=6, activestyle="none", **field_kw)
+    hist = tk.Listbox(f, width=cwid(68), height=4, activestyle="none", **field_kw)
     row("Recent", hist)
 
     bf = ttk.Frame(f)
-    ttk.Button(bf, text="Open settings folder", command=lambda: os.startfile(APPDIR)).pack(side="left")
+
+    def copy_diagnostics():
+        w.clipboard_clear()
+        w.clipboard_append(diagnostics_text())
+        show("Diagnostics copied to the clipboard", "#58d68d", 2000)
+    ttk.Button(bf, text="Settings folder", command=lambda: os.startfile(APPDIR)).pack(side="left")
+    ttk.Button(bf, text="Copy diagnostics", command=copy_diagnostics).pack(side="left", padx=8)
     ttk.Button(bf, text="Close", command=lambda: close()).pack(side="left", padx=8)
     ttk.Button(bf, text="Quit SayCast", command=lambda: tray and tray.stop()).pack(side="left")
-    row("", bf)
+    bf.grid(row=r[0], column=0, columnspan=4, sticky="w", pady=(8, 0))
+    r[0] += 1
 
     def save_texts():
         setcfg("extra_vocab", vocab.get("1.0", "end").strip())
@@ -1456,9 +1503,74 @@ def toggle_autostart(icon=None, item=None):
 def change_ptt(icon=None, item=None):
     global capture_cb
     capture_cb = finish_capture
+    if not hooks_on:
+        start_hooks()  # picking a button needs the hooks
     show("Press the mouse side button or key you want to use for talking\n"
          "Suggested: the forward side button (X2)  -  Esc = cancel", "#5dade2")
     log("Waiting for you to press the new talk button...")
+
+
+hooks_on = False
+_hooks_lock = threading.Lock()
+
+
+def start_hooks():
+    """Install the mouse and keyboard hooks (the talk button, Esc-to-cancel, button picking)."""
+    global mouse_listener, kb_listener, hooks_on
+    with _hooks_lock:
+        if hooks_on:
+            return
+        press_mode.clear()
+        mouse_listener = mouse.Listener(on_click=on_click, win32_event_filter=mouse_filter)
+        kb_listener = keyboard.Listener(on_press=on_key_press, on_release=on_key_release,
+                                        win32_event_filter=key_filter)
+        mouse_listener.start()
+        kb_listener.start()
+        hooks_on = True
+
+
+def stop_hooks():
+    """Remove every hook so SayCast no longer sees or swallows any input, then release the talk button."""
+    global hooks_on
+    with _hooks_lock:
+        if not hooks_on:
+            return
+        hooks_on = False
+        for listener in (mouse_listener, kb_listener):
+            listener.stop()
+        press_mode.clear()
+    release_talk_button()
+
+
+def toggle_hooks(icon=None, item=None):
+    stop_hooks() if hooks_on else start_hooks()
+
+
+PANIC_VK = 0x7B  # F12, with Ctrl+Alt+Shift held
+
+
+def panic_pressed(vk: int) -> bool:
+    return vk == PANIC_VK and all(user32.GetAsyncKeyState(k) < 0 for k in (0x11, 0x12, 0x10))
+
+
+def panic():
+    stop_hooks()
+    log("[panic] input hooks switched off")
+    show("SayCast input hooks OFF (panic key). Tray menu > Input hooks to turn them back on.", "#ff6b6b", 6000)
+    notify("SayCast input hooks are OFF. Turn them back on from the tray menu.")
+
+
+def diagnostics_text() -> str:
+    """Everything needed to understand a problem report, for the Settings 'Copy diagnostics' button."""
+    import platform
+    try:
+        with open(LOG_FILE, encoding="utf-8", errors="replace") as f:
+            noise = re.compile(r"it/s|Download complete|Reconstruct|Fetching|Downloading bytes|\x1b\[")
+            tail = [ln.rstrip() for ln in f.readlines()[-600:] if ln.strip() and not noise.search(ln)][-40:]
+    except OSError:
+        tail = ["(no log yet)"]
+    return "\n".join([f"SayCast {build_label()}", f"Windows {platform.platform()}, Python {sys.version.split()[0]}",
+                      f"hooks on: {hooks_on}, paused: {paused}", f"settings: {json.dumps(cfg)}", "--- log ---", *tail])
 
 
 def set_paused(v: bool):
@@ -1479,12 +1591,7 @@ def setup(icon):
     if cfg["check_updates"]:
         threading.Thread(target=check_for_update, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
-    global mouse_listener, kb_listener
-    mouse_listener = mouse.Listener(on_click=on_click, win32_event_filter=mouse_filter)
-    kb_listener = keyboard.Listener(on_press=on_key_press, on_release=on_key_release,
-                                    win32_event_filter=key_filter)
-    mouse_listener.start()
-    kb_listener.start()
+    start_hooks()
     threading.Thread(target=hook_worker, daemon=True).start()
     threading.Thread(target=stuck_watchdog, daemon=True).start()
     try:
@@ -1575,6 +1682,11 @@ def selftest():
     assert clean("slash s hi there") == "/s hi there" and clean("slash p pull in 5") == "/p pull in 5"
     assert clean("slash ra ready") == "/ra ready" and clean("slash w Bob hey") == "/w Bob hey"
     assert clean("slash gold is high") == "slash gold is high"  # a word that merely starts with a letter is not a channel
+    # emotes are one plain line (WoW has no switchable "emote channel"), never the two-step channel send
+    assert clean("slash emote waves hello") == "/e waves hello" and clean("slash me dances") == "/e dances"
+    assert clean("slash emote") is None and clean("slash meet at the bank") == "slash meet at the bank"
+    assert _fake_send("/e waves") == (["ENTER", "PASTE:/e waves", "ENTER"], True)
+    assert split_channel("/e waves") == (None, "/e waves") and practice_steps("/g hi") == "/g  +  hi"
     assert clean("slash cast fireball") == "slash cast fireball"  # unknown words stay plain chat text
     # the text after a channel is sent as its own chat line, so it may never be a command
     assert clean("/s /script x") is None and clean("/p /cast fireball") is None and clean("/w Bob /run x") is None
@@ -1632,6 +1744,7 @@ def main():
         pystray.MenuItem("Change talk button", change_ptt),
         pystray.MenuItem("Theme", pystray.Menu(*(theme_item(k, t["label"]) for k, t in THEMES.items()))),
         pystray.MenuItem("Pause voice", lambda i, it: set_paused(not paused), checked=lambda i: paused),
+        pystray.MenuItem("Input hooks (Ctrl+Alt+Shift+F12 turns them off)", toggle_hooks, checked=lambda i: hooks_on),
         pystray.MenuItem("Start with Windows", toggle_autostart, checked=lambda i: autostart_on()),
         pystray.MenuItem("Quit", quit_app),
     )

@@ -14,7 +14,7 @@ from pynput import keyboard, mouse  # noqa: E402
 
 WORDS = ["slash", "forward", "party", "guild", "raid", "whisper", "say", "one", "/p", "/s", "/w", "/g", "/cast",
          "/use", "/", "fireball", "Bob,", "hello", "inc", "LFM", "dps", "|cffff0000", "\n", "/p /cast", "//",
-         "/script", "/run", "/logout", "/quit", "/stopmacro", "/ra", "/1", "\x00", "‮"]
+         "/script", "/run", "/logout", "/quit", "/stopmacro", "/ra", "/1", "\x00", "‮", "emote", "me", "/e", "g", "s"]
 
 
 class CommandGate(unittest.TestCase):
@@ -176,6 +176,106 @@ class Rebinding(unittest.TestCase):
         self.assertTrue(done.wait(2))
         self.assertIsNot(seen["thread"], threading.current_thread())  # never inside the input-hook callback
         self.assertEqual(seen["x"], mouse.Button.x1)
+
+
+class NewFeatures(unittest.TestCase):
+    def tearDown(self):
+        s.cfg.clear()
+        s.cfg.update(s.DEFAULTS)
+        s.user32 = __import__("ctypes").windll.user32
+
+    def test_release_tail_keeps_recording_a_moment_after_release(self):
+        import time as real_time
+        import numpy as np
+        slept = []
+        old_time = s.time
+        s.time = SimpleNamespace(sleep=slept.append, time=real_time.time, strftime=real_time.strftime)
+        try:
+            for tail, expected in ((True, [0.2]), (False, [])):
+                slept.clear()
+                s.cfg["release_tail"] = 0.2
+                s.recording, s.press_time = True, real_time.time() - 5
+                s.audio_chunks[:] = [np.zeros(16000, dtype="float32")]
+                s.stop_recording(tail=tail)
+                self.assertEqual(slept, expected)
+                self.assertFalse(s.recording)
+                while not s.jobs.empty():
+                    s.jobs.get()
+        finally:
+            s.time = old_time
+
+    def test_practice_mode_types_nothing(self):
+        import threading
+        import numpy as np
+        sent = []
+        spoken = {"text": "slash guild hello there"}
+        s.model = SimpleNamespace(transcribe=lambda *a, **k: ([SimpleNamespace(text=spoken["text"])], None))
+        s.cfg.update(practice=True, cancel_window=0, beeps=False)
+        old = (s.send_to_chat, s.wow_is_foreground)
+        s.send_to_chat = lambda text: sent.append(text) or True
+        s.wow_is_foreground = lambda: True
+        before = len(s.history)
+        threading.Thread(target=s.worker, daemon=True).start()
+        s.jobs.put(np.zeros(16000, dtype="float32"))
+        for _ in range(100):
+            if len(s.history) > before:
+                break
+            __import__("time").sleep(0.05)
+        s.send_to_chat, s.wow_is_foreground = old
+        self.assertEqual(sent, [])  # practice mode never types
+        self.assertTrue(s.history[-1][1].startswith("practice"))
+        self.assertEqual(s.history[-1][2], "/g hello there")
+
+    def test_panic_key_switches_hooks_off(self):
+        import time as real_time
+        hits = []
+        old_panic = s.panic
+        s.panic = lambda: hits.append(1)
+        try:
+            s.user32 = SimpleNamespace(GetAsyncKeyState=lambda v: -1)  # Ctrl+Alt+Shift all held
+            self.assertTrue(s.key_filter(0x100, SimpleNamespace(vkCode=0x7B)))  # returns True = not suppressed
+            real_time.sleep(0.3)
+            self.assertEqual(hits, [1])
+            s.user32 = SimpleNamespace(GetAsyncKeyState=lambda v: 0)  # F12 alone does nothing
+            s.key_filter(0x100, SimpleNamespace(vkCode=0x7B))
+            real_time.sleep(0.2)
+            self.assertEqual(hits, [1])
+        finally:
+            s.panic = old_panic
+        s.hooks_on = False
+        s.stop_hooks()  # safe to call when the hooks are already off
+
+    def test_diagnostics_text(self):
+        import tempfile
+        old = s.LOG_FILE
+        with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8") as f:
+            f.write("useful line\nDownloading bytes: 1.0MB/s it/s\n\x1b[Anoise\nanother useful line\n")
+        s.LOG_FILE = f.name
+        try:
+            text = s.diagnostics_text()
+        finally:
+            s.LOG_FILE = old
+            os.remove(f.name)
+        self.assertIn(s.build_label(), text)
+        self.assertIn("useful line", text)
+        self.assertNotIn("it/s", text)
+        self.assertNotIn("\x1b", text)
+
+    def test_release_tail_setting_is_clamped(self):
+        import tempfile
+        old = s.CFG_FILE
+        d = tempfile.mkdtemp()
+        s.CFG_FILE = os.path.join(d, "settings.json")
+        try:
+            with open(s.CFG_FILE, "w") as f:
+                f.write('{"release_tail": 99, "practice": "yes"}')
+            s.cfg.clear()
+            s.cfg.update(s.DEFAULTS)
+            s.load_cfg()
+            self.assertEqual(s.cfg["release_tail"], 1)
+            self.assertIs(s.cfg["practice"], False)  # a wrong-typed value is ignored
+        finally:
+            s.CFG_FILE = old
 
 
 if __name__ == "__main__":

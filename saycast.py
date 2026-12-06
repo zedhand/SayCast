@@ -774,6 +774,25 @@ def on_click(x, y, button, pressed):
 mouse_listener = kb_listener = None
 esc_swallowed = False
 hook_q: "queue.SimpleQueue[bool]" = queue.SimpleQueue()
+# True while a talk-button press was swallowed. The press that PICKS the button reaches Windows, so its
+# release must too, or Windows thinks the button is stuck down and clicks stop working.
+swallowed = {"mouse": False, "key": False}
+
+
+def release_talk_button():
+    """Safety net on exit: if Windows still thinks the talk button is held, release it."""
+    try:
+        if isinstance(ptt, mouse.Button):
+            vk, up, data = {mouse.Button.x1: (5, 0x100, 1), mouse.Button.x2: (6, 0x100, 2),
+                            mouse.Button.middle: (4, 0x40, 0)}.get(ptt, (None, 0, 0))
+            if vk and user32.GetAsyncKeyState(vk) < 0:
+                user32.mouse_event(up, 0, 0, data, 0)
+        else:
+            vk = getattr(ptt, "vk", None) or getattr(getattr(ptt, "value", None), "vk", None)
+            if vk and user32.GetAsyncKeyState(vk) < 0:
+                user32.keybd_event(vk, 0, 2, 0)  # KEYEVENTF_KEYUP
+    except Exception as e:
+        log(f"[exit] couldn't release the talk button: {e}")
 
 
 def hook_worker():
@@ -795,7 +814,8 @@ def mouse_filter(msg, data):
             down = msg == 0x20B
     elif ptt == mouse.Button.middle and msg in (0x207, 0x208):  # WM_MBUTTONDOWN/UP
         down = msg == 0x207
-    if down is not None:
+    if down is not None and (down or swallowed["mouse"]):  # a release is only swallowed if its press was
+        swallowed["mouse"] = down
         hook_q.put(down)
         mouse_listener.suppress_event()
     return True
@@ -817,7 +837,8 @@ def key_filter(msg, data):
             kb_listener.suppress_event()
         return True
     vk = getattr(ptt, "vk", None) or getattr(getattr(ptt, "value", None), "vk", None)
-    if vk is not None and data.vkCode == vk:
+    if vk is not None and data.vkCode == vk and (down or swallowed["key"]):
+        swallowed["key"] = down
         hook_q.put(down)
         kb_listener.suppress_event()
     return True
@@ -1347,6 +1368,18 @@ def clean_stale_temp():
 
 
 def selftest():
+    global ptt, mouse_listener
+    from types import SimpleNamespace
+    hits = []
+    old_ptt, old_ml = ptt, mouse_listener
+    ptt, mouse_listener = mouse.Button.x1, SimpleNamespace(suppress_event=lambda: hits.append(1))
+    ev = SimpleNamespace(mouseData=1 << 16)  # XBUTTON1
+    mouse_filter(0x20C, ev)  # release of the press that PICKED the button: must reach Windows
+    assert not hits
+    mouse_filter(0x20B, ev)
+    mouse_filter(0x20C, ev)  # normal press + release: both swallowed
+    assert len(hits) == 2 and not swallowed["mouse"]
+    ptt, mouse_listener = old_ptt, old_ml
     assert str_to_ptt(ptt_to_str(mouse.Button.x1)) == mouse.Button.x1
     assert str_to_ptt(ptt_to_str(keyboard.Key.f13)) == keyboard.Key.f13
     assert str_to_ptt(ptt_to_str(keyboard.KeyCode.from_vk(0xC0))) == keyboard.KeyCode.from_vk(0xC0)
@@ -1414,6 +1447,7 @@ def main():
     )
     tray = pystray.Icon("SayCast", logo("#3498db", 4), "SayCast", menu)
     tray.run(setup)
+    release_talk_button()
     os._exit(0)
 
 

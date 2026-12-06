@@ -16,7 +16,7 @@ SayCast is an independent fan project. It is not affiliated with or endorsed by 
 
 ## Install
 
-1. Download `SayCast.exe` from the [Releases](https://github.com/zedhand/SayCast/releases) page, or build it yourself (below), or run `python saycast.py`.
+1. Download `SayCast.exe` from the [Releases](https://github.com/zedhand/SayCast/releases) page, or build it yourself (below), or run from source: `pip install -r requirements.txt` then `python saycast.py`.
 2. The unsigned exe may trigger a SmartScreen warning: **More info > Run anyway**. Startup takes a few seconds (single-file exe unpacks itself).
 3. First run downloads the speech model (~500 MB for `small.en`).
 
@@ -46,13 +46,15 @@ Settings save as you change them. The tray menu also has Pause and Quit.
 
 - One chat message per press. Never splits, repeats or queues. Over 255 characters is trimmed.
 - Lines starting with `/` are blocked unless they are a chat channel (`/s /p /g /w /y /i /ra /o /r /1-5`). No `/cast`, `/use`, macros.
-- Only sends while the WoW window is the active window (title must contain "World of Warcraft").
+- Only sends while the WoW window is the active window (title must contain "World of Warcraft" **and** the process must be a `Wow*.exe`, so a browser tab with that title is never typed into).
 - Never reads or writes game memory or files. Input is synthetic keyboard/mouse only, so **no third-party tool is guaranteed ban-proof**. Use at your own risk.
 
 ## Known limits
 
 - If the chat box is already open when you talk, the first Enter sends/closes it. Start with chat closed.
 - The on-screen text needs WoW in windowed or borderless mode (not exclusive fullscreen).
+- Your clipboard is restored after each send, but only text: a copied image or file is not kept. Windows clipboard history will record the spoken lines.
+- The microphone is only open while you talk (and while Settings is open for the level meter). Opening it adds a fraction of a second after you press; the beep means it is ready.
 - Windows only.
 
 ## Build from source

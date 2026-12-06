@@ -18,6 +18,7 @@ Settings live in %APPDATA%\\SayCast\\settings.json (tray menu -> Open settings f
 
 import ctypes
 import ctypes.wintypes as wt
+import hashlib
 import json
 import os
 import queue
@@ -116,7 +117,8 @@ def load_glossary() -> "re.Pattern | None":
     Whisper's prompt only fits ~220 tokens, so these are fixed after transcription instead.
     shortcut: fixes casing only, not misheard words; add those to 'replacements'."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    common = {"the", "and", "for", "you", "not", "can", "has", "all", "any", "new", "old", "out", "off", "own"}
+    stop = {"map", "mag", "rap", "ids", "the", "and", "for", "you", "not", "can", "has", "all", "any", "new", "old"}
+    keep3 = {"LoS", "BtA", "BiS", "PuG", "SnD"}  # 3-letter mixed-case terms: most (HoW, CoW, MoD) are real words
     terms: dict = {}
     try:
         for name in ("wow-glossary-classic.md", "wow-acronyms-slang.md"):
@@ -126,7 +128,9 @@ def load_glossary() -> "re.Pattern | None":
                         t = t.strip()
                         mixed = any(c.isupper() for c in t[1:]) and any(c.islower() for c in t)
                         allcaps = t.isupper() and len(t) >= 3
-                        if re.fullmatch(r"[A-Za-z0-9' ]+", t) and (mixed or allcaps) and t.lower() not in common:
+                        if len(t) == 3 and mixed and t not in keep3:
+                            continue
+                        if re.fullmatch(r"[A-Za-z0-9']+", t) and (mixed or allcaps) and t.lower() not in stop:
                             terms.setdefault(t.lower(), t)
     except OSError:
         return None
@@ -178,7 +182,11 @@ def load_cfg():
     global ptt, click_point
     try:
         with open(CFG_FILE, encoding="utf-8") as f:
-            cfg.update({k: v for k, v in json.load(f).items() if k in DEFAULTS})  # drops obsolete keys
+            for k, v in json.load(f).items():  # drops obsolete keys and wrong-typed values
+                if k in DEFAULTS and _type_ok(DEFAULTS[k], v):
+                    cfg[k] = v
+                elif k in DEFAULTS:
+                    log(f"[settings] ignoring bad value for '{k}': {v!r}")
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -191,9 +199,26 @@ def load_cfg():
         pass
 
 
+def _type_ok(default, v) -> bool:
+    if default is None:  # "ptt": a string or unset
+        return v is None or isinstance(v, str)
+    if isinstance(default, bool):
+        return isinstance(v, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, type(default))
+
+
+_cfg_lock = threading.Lock()
+
+
 def save_cfg():
-    with open(CFG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
+    # write-then-rename so a crash mid-write can't leave a half-written settings file
+    with _cfg_lock:
+        tmp = CFG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+        os.replace(tmp, CFG_FILE)
 
 
 def ptt_to_str(x) -> str:
@@ -201,9 +226,9 @@ def ptt_to_str(x) -> str:
         return "mouse:" + x.name
     if isinstance(x, keyboard.Key):
         return "key:" + x.name
-    if getattr(x, "char", None):
-        return "char:" + x.char
-    return f"vk:{x.vk}"
+    if getattr(x, "vk", None) is not None:  # key_filter matches on vk, so keep it
+        return f"vk:{x.vk}"
+    return "char:" + x.char
 
 
 def str_to_ptt(s):
@@ -216,7 +241,12 @@ def str_to_ptt(s):
         if kind == "key":
             return keyboard.Key[val]
         if kind == "char":
-            return keyboard.KeyCode.from_char(val)
+            if len(val) != 1:
+                raise ValueError(val)
+            scan = ctypes.windll.user32.VkKeyScanW
+            scan.argtypes = [ctypes.c_wchar]
+            vk = scan(val) & 0xFF  # old saves: char-only keys had no vk
+            return keyboard.KeyCode.from_vk(vk) if vk != 0xFF else None
         if kind == "vk":
             return keyboard.KeyCode.from_vk(int(val))
     except (KeyError, ValueError):
@@ -248,12 +278,41 @@ def set_status(state: str, tip: str):
 
 
 # ----------------------------------------------------------------- WoW ------
+kernel32 = ctypes.windll.kernel32
+kernel32.OpenProcess.restype = wt.HANDLE
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+
+
+def exe_name(pid: int) -> str:
+    """Lower-case exe file name of a process, or '' if it can't be read."""
+    h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        n = wt.DWORD(1024)
+        ok = kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n))
+        return os.path.basename(buf.value).lower() if ok else ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
 def wow_is_foreground() -> bool:
+    """Title must match AND the process must be a WoW exe (Wow.exe, WowClassic.exe...), so a browser
+    tab or chat window titled 'World of Warcraft' never receives the text."""
     hwnd = user32.GetForegroundWindow()
     length = user32.GetWindowTextLengthW(hwnd)
     buf = ctypes.create_unicode_buffer(length + 1)
     user32.GetWindowTextW(hwnd, buf, length + 1)
-    return cfg["window_title"].lower() in buf.value.lower()
+    if cfg["window_title"].lower() not in buf.value.lower():
+        return False
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    exe = exe_name(pid.value)
+    if exe.startswith("wow"):
+        return True
+    log(f"[not WoW] window title matches but the process is '{exe or 'unknown'}'")
+    return False
 
 
 def wow_client_rect():
@@ -310,21 +369,23 @@ def send_to_chat(text: str):
         old_clip = pyperclip.paste()
     except Exception:
         pass
-    pyperclip.copy(text)
-    time.sleep(0.03)
-    if focus == "enter":
+    try:
+        pyperclip.copy(text)
+        time.sleep(0.03)
+        if focus == "enter":
+            tap(keyboard.Key.enter)
+            time.sleep(0.08)
+        elif focus == "click":
+            click_chat_line()
+            time.sleep(0.08)
+        with kb.pressed(keyboard.Key.ctrl):
+            tap("v")
+        time.sleep(0.08)
         tap(keyboard.Key.enter)
-        time.sleep(0.08)
-    elif focus == "click":
-        click_chat_line()
-        time.sleep(0.08)
-    with kb.pressed(keyboard.Key.ctrl):
-        tap("v")
-    time.sleep(0.08)
-    tap(keyboard.Key.enter)
-    time.sleep(0.1)
-    if old_clip is not None:
-        pyperclip.copy(old_clip)
+        time.sleep(0.1)
+    finally:  # shortcut: restores text only; a copied image/file is not kept
+        if old_clip is not None:
+            pyperclip.copy(old_clip)
 
 
 # ------------------------------------------------------------ recording -----
@@ -347,6 +408,13 @@ def start_recording():
         show("Still loading the speech model...", "#5dade2", 1500)
         beep(330, 150)
         return
+    try:
+        if not stream:  # mic is only open while talking (or while Settings shows the level meter)
+            open_stream()
+    except Exception as e:
+        notify(f"Can't open the microphone: {e}")
+        beep(330, 150)
+        return
     audio_chunks.clear()
     press_time = time.time()
     recording = True
@@ -366,6 +434,8 @@ def stop_recording():
     if not recording:
         return
     recording = False
+    if not (settings_win is not None and settings_win.winfo_exists()):
+        close_stream()
     if time.time() - press_time < cfg["min_hold"] or not audio_chunks:
         set_status("idle", "ready")
         show(None)
@@ -512,21 +582,26 @@ def download_cuda_libs():
         wheel = next(u for v in sorted((v for v in releases if re.fullmatch(r"[\d.]+", v)),
                                        key=lambda v: [int(x) for x in v.split(".")], reverse=True)
                      for u in releases[v] if u["filename"].endswith("win_amd64.whl"))
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".whl") as tmp:
-            got, last = 0, -1
-            req = urllib.request.urlopen(wheel["url"], timeout=60)
-            while chunk := req.read(1 << 20):
-                tmp.write(chunk)
-                got += len(chunk)
-                pct = got * 100 // max(1, wheel["size"])
-                if pct // 5 != last:
-                    last = pct // 5
-                    show(f"Downloading GPU libraries ({pkg.split('-')[1]}): {pct}%", "#5dade2")
-        with zipfile.ZipFile(tmp.name) as z:
-            for m in z.namelist():
-                if m.lower().endswith(".dll") and "/bin/" in m:
-                    z.extract(m, CUDA_DIR)
-        os.remove(tmp.name)
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".whl")
+        try:
+            got, last, digest = 0, -1, hashlib.sha256()
+            with tmp, urllib.request.urlopen(wheel["url"], timeout=60) as req:
+                while chunk := req.read(1 << 20):
+                    tmp.write(chunk)
+                    digest.update(chunk)
+                    got += len(chunk)
+                    pct = got * 100 // max(1, wheel["size"])
+                    if pct // 5 != last:
+                        last = pct // 5
+                        show(f"Downloading GPU libraries ({pkg.split('-')[1]}): {pct}%", "#5dade2")
+            if digest.hexdigest() != wheel["digests"]["sha256"]:
+                raise RuntimeError(f"{pkg} download is corrupt (checksum mismatch)")
+            with zipfile.ZipFile(tmp.name) as z:
+                for m in z.namelist():
+                    if m.lower().endswith(".dll") and "/bin/" in m:
+                        z.extract(m, CUDA_DIR)
+        finally:
+            os.remove(tmp.name)
 
 
 def fetch_model(name: str) -> str:
@@ -552,11 +627,18 @@ def fetch_model(name: str) -> str:
         allow_patterns=["config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.*"])
 
 
+load_gen = 0
+
+
 def reload_model():
     """(Re)load the speech model on a background thread. GPU falls back to CPU on any failure."""
+    global load_gen
+    load_gen += 1
+    gen = load_gen  # a newer reload makes this one stale; stale loads must not replace the model
+    model_ready.clear()
+
     def run():
         global model
-        model_ready.clear()
         try:
             set_status("load", "loading speech model (first run downloads ~500 MB)")
             show("Loading speech model...", "#5dade2")
@@ -569,15 +651,18 @@ def reload_model():
             path = fetch_model(cfg["model"])
             show("Loading speech model...", "#5dade2")
             try:
-                model = WhisperModel(path, device=device,
-                                     compute_type="float16" if device == "cuda" else "int8")
+                m = WhisperModel(path, device=device,
+                                 compute_type="float16" if device == "cuda" else "int8")
             except Exception as e:
-                if device != "cuda":
+                if device != "cuda" or gen != load_gen:
                     raise
                 log(f"[gpu] failed, falling back to CPU: {e}")
                 notify(f"GPU unavailable ({e}). Using CPU instead.")
                 setcfg("device", "cpu")
-                model = WhisperModel(path, device="cpu", compute_type="int8")
+                m = WhisperModel(path, device="cpu", compute_type="int8")
+            if gen != load_gen:
+                return
+            model = m
             model_ready.set()
             set_status("idle", "ready")
             show(f"Ready ({cfg['device'].upper()}, {cfg['model']})", "#58d68d", 2000)
@@ -586,8 +671,9 @@ def reload_model():
             if ptt:
                 log(f"Ready. Hold {cfg['ptt']} to talk.")
         except Exception as e:
-            log(f"[error] model failed to load: {e}")
-            notify(f"Model failed to load: {e}")
+            if gen == load_gen:
+                log(f"[error] model failed to load: {e}")
+                notify(f"Model failed to load: {e}")
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -615,6 +701,16 @@ def on_click(x, y, button, pressed):
 
 mouse_listener = kb_listener = None
 esc_swallowed = False
+hook_q: "queue.SimpleQueue[bool]" = queue.SimpleQueue()
+
+
+def hook_worker():
+    """The OS input hook must return fast (about 300 ms or Windows drops it), so presses are queued here."""
+    while True:
+        try:
+            ptt_down() if hook_q.get() else ptt_up()
+        except Exception as e:
+            log(f"[error] talk button handler: {e}")
 
 
 def mouse_filter(msg, data):
@@ -628,7 +724,7 @@ def mouse_filter(msg, data):
     elif ptt == mouse.Button.middle and msg in (0x207, 0x208):  # WM_MBUTTONDOWN/UP
         down = msg == 0x207
     if down is not None:
-        ptt_down() if down else ptt_up()
+        hook_q.put(down)
         mouse_listener.suppress_event()
     return True
 
@@ -650,7 +746,7 @@ def key_filter(msg, data):
         return True
     vk = getattr(ptt, "vk", None) or getattr(getattr(ptt, "value", None), "vk", None)
     if vk is not None and data.vkCode == vk:
-        ptt_down() if down else ptt_up()
+        hook_q.put(down)
         kb_listener.suppress_event()
     return True
 
@@ -815,14 +911,35 @@ def input_devices() -> list:
         return []
 
 
+_stream_lock = threading.Lock()
+
+
+def close_stream():
+    global stream, level
+    with _stream_lock:
+        if stream:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            stream = None
+        level = 0.0
+
+
 def open_stream():
     global stream
-    if stream:
-        try:
-            stream.close()
-        except Exception:
-            pass
-        stream = None
+    with _stream_lock:
+        if stream:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            stream = None
+        _open_stream_locked()
+
+
+def _open_stream_locked():
+    global stream
     dev = None
     if cfg["mic"]:
         for i, d in enumerate(sd.query_devices()):
@@ -908,6 +1025,11 @@ def open_settings_window():
     row("Theme", th)
     row("How it works", combo("mode", MODE_LABELS))
 
+    try:
+        if not stream:
+            open_stream()  # feeds the level meter while this window is open
+    except Exception as ex:
+        notify(f"Can't open the microphone: {ex}")
     mics = ["(Windows default)"] + input_devices()
     mic = ttk.Combobox(f, state="readonly", width=44, values=mics)
     mic.set(cfg["mic"] or mics[0])
@@ -924,8 +1046,12 @@ def open_settings_window():
     row("Mic level", meter)
 
     row("Open chat by", combo("chat_focus", FOCUS_LABELS))
-    cw = ttk.Spinbox(f, from_=0, to=5, increment=0.5, width=6,
-                     command=lambda: setcfg("cancel_window", float(cw.get())))
+    def cw_changed():
+        try:
+            setcfg("cancel_window", max(0.0, min(5.0, float(cw.get()))))
+        except ValueError:
+            pass  # typed text that isn't a number: keep the old value
+    cw = ttk.Spinbox(f, from_=0, to=5, increment=0.5, width=6, command=cw_changed)
     cw.set(cfg["cancel_window"])
     row("Cancel window (sec)", cw)
 
@@ -969,6 +1095,8 @@ def open_settings_window():
     def close():
         w._save_vocab()
         w.destroy()
+        if not recording:
+            close_stream()
     w.protocol("WM_DELETE_WINDOW", close)
 
     shown = [None]
@@ -1103,8 +1231,10 @@ def setup(icon):
                                     win32_event_filter=key_filter)
     mouse_listener.start()
     kb_listener.start()
+    threading.Thread(target=hook_worker, daemon=True).start()
     try:
-        open_stream()
+        open_stream()  # startup check only; the mic is closed again until you talk
+        close_stream()
     except Exception as e:
         notify(f"Can't open the microphone: {e}")
     if not ptt:  # first run: open settings (tray icon may be hidden in the ^ overflow) and ask for a button
@@ -1115,27 +1245,39 @@ def setup(icon):
 def selftest():
     assert str_to_ptt(ptt_to_str(mouse.Button.x1)) == mouse.Button.x1
     assert str_to_ptt(ptt_to_str(keyboard.Key.f13)) == keyboard.Key.f13
-    assert str_to_ptt(ptt_to_str(keyboard.KeyCode.from_char("`"))) == keyboard.KeyCode.from_char("`")
+    assert str_to_ptt(ptt_to_str(keyboard.KeyCode.from_vk(0xC0))) == keyboard.KeyCode.from_vk(0xC0)
+    assert str_to_ptt("char:a").vk == 0x41 and str_to_ptt(ptt_to_str(keyboard.KeyCode.from_char("a"))).vk == 0x41
     assert str_to_ptt("garbage") is None
+    assert exe_name(os.getpid()).startswith("python") or exe_name(os.getpid()).endswith(".exe")
+    assert exe_name(0) == "" and not _type_ok(1.0, "1") and _type_ok(1.0, 1) and not _type_ok(True, 1)
+    assert _type_ok(None, "mouse:x1") and not _type_ok({}, "x")
     assert clean("l f m heroic dps and tank") == "LFM heroic DPS and tank"
     assert GLOSSARY_RE and clean("pull los then bta gear") == "pull LoS then BtA gear", clean("pull los then bta gear")
+    for plain in ("how do I tow the cow to the map", "set bonus and hard res", "the mod is a rap and a pom"):
+        assert clean(plain) == plain, clean(plain)  # glossary must never recase ordinary words
     assert clean("/cast Fireball") is None
-    assert clean("/s hello") == "/s hello"
+    assert clean("/s hello") == "/s hello" and clean("/S  hello") == "/S hello"
+    assert clean("//cast x") is None and clean("  /use item") is None and clean("/") is None
+    cfg["replacements"] = {"slash cast": "/cast"}
+    assert clean("slash cast fireball") is None  # a user replacement can't sneak a command past the gate
+    cfg["replacements"] = {}
     assert clean("Thank you.") is None
+    long = clean("/s " + "a" * 400)
+    assert long.startswith("/s ") and len(long) == MAX_CHARS
     assert len(clean("a" * 400)) == MAX_CHARS
     print("selftest ok")
 
 
 def main():
-    load_cfg()
-    migrate_autostart()
-    if not os.path.exists(CFG_FILE):
-        save_cfg()
     # one copy at a time (the handle must stay alive for the whole run)
     global _mutex
     _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "SayCast-single-instance")
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         return
+    load_cfg()
+    migrate_autostart()
+    if not os.path.exists(CFG_FILE):
+        save_cfg()
     global tray
     menu = pystray.Menu(  # default=True: left-clicking the tray icon opens Settings
         pystray.MenuItem("Settings...", lambda i, it: ui_q.put(open_settings_window), default=True),
